@@ -64,10 +64,10 @@ enum AppInfo {
     static let name = "BeamerPresenter"
 
     static var version: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "7.10"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "7.11"
     }
 
-    /// e.g. "Version 7.10"
+    /// e.g. "Version 7.11"
     static var versionLine: String { "Version \(version)" }
 
     /// e.g. "Build 260621-1901175" — stamped at build time (see BuildInfo).

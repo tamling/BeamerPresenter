@@ -1,5 +1,14 @@
 # Changelog
 
+## v7.11 — 2026-12-25
+
+- **The automatic release now actually happens.** 7.10 was meant to create
+  `v7.10.0` on merge, but both workflows put it in the "main (latest build)"
+  pre-release instead: when a tag does not exist, `gh api` prints the 404 body
+  on stdout, and the publish step read that as an existing tag. It now goes by
+  `gh`'s exit status. This release is the first one created on its own; 7.10
+  is only in the pre-release.
+
 ## v7.10 — 2026-12-25
 
 - **Every push to main publishes again.** A push that brings a new version
