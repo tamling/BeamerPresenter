@@ -1,5 +1,17 @@
 # Changelog
 
+## v7.10 — 2026-12-25
+
+- **Every push to main publishes again.** A push that brings a new version
+  creates the release `vX.Y.0` on its own — tag, `.deb` and the macOS app —
+  with no tag to push by hand. A push without a version change updates the
+  **"main (latest build)"** pre-release instead, so the files of a published
+  version never change after the fact (the reason 7.9 had stopped publishing
+  from main). Pushing a `vX.Y.0` tag yourself still works as before.
+- Building and publishing stay separate: the build jobs are read-only, and only
+  the publish job — which runs no code from the repository — can write to
+  releases.
+
 ## v7.9 — 2026-12-25
 
 A follow-up security review (21 Nov) found that opening an untrusted `.tex`
