@@ -75,7 +75,7 @@ Maintainer: beamerpresenter
 Priority: optional
 Section: education
 Depends: xdg-desktop-portal, libwebkit2gtk-4.1-0, libgtk-3-0
-Recommends: xdg-desktop-portal-gtk, libreoffice-impress, latexmk, texlive-latex-recommended
+Recommends: xdg-desktop-portal-gtk, libreoffice-impress, texlive-latex-base, texlive-latex-recommended
 Description: Present LaTeX Beamer PDFs with speaker notes
  Presenter console for LaTeX Beamer and PDF decks: current and next
  slide, speaker notes (from split PDFs, \note{} in the .tex, or

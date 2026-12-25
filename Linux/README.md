@@ -19,8 +19,9 @@ Built with [Tauri 2](https://tauri.app) (Rust + WebKitGTK) and
     the audience sees the left half, the console shows the right half.
   - Plain PDFs: `\note{…}` text is read from the `.tex` next to the PDF
     (exact page mapping via the sibling `.nav` file when present).
-- **.tex opening** — uses the sibling PDF, or compiles via
-  `latexmk`/`pdflatex`/`xelatex`/`lualatex`.
+- **.tex opening** — uses the sibling PDF, or (after asking) compiles a
+  private copy of the folder with `pdflatex` (+ `bibtex` when needed); no
+  latexmk, so decks needing biber/makeindex are built outside the app.
 - **PowerPoint** — `.pptx`/`.ppt`/`.odp` convert via headless LibreOffice;
   `.pptx` **speaker notes** are read straight from the file and shown in the
   console (the converted PDF alone wouldn't carry them).
@@ -78,7 +79,7 @@ sudo apt install ./BeamerPresenter_*.deb
 
 Install with `apt install ./…` (not bare `dpkg -i`) so dependencies are
 resolved: WebKitGTK, GTK and the XDG portal are hard `Depends`, and
-LibreOffice Impress + latexmk/TeX Live are `Recommends` — apt installs them
+LibreOffice Impress + TeX Live are `Recommends` — apt installs them
 by default, `--no-install-recommends` skips them for a minimal install.
 
 No Node/npm needed — the frontend is plain HTML/CSS/JS served from `ui/`,
@@ -99,8 +100,8 @@ both SHA-256 sums, and leaves the README and a render check to you. pdf.js 6
 removed `PDFDocumentProxy.destroy()`; `ui/js/slides.js` tears the document down
 through its loading task, which works on 4 and 6 alike.
 
-Optional: `latexmk`/TeX Live for compiling `.tex` files
-(`sudo apt install latexmk texlive-latex-extra`), and LibreOffice for opening
+Optional: TeX Live for compiling `.tex` files
+(`sudo apt install texlive-latex-extra`), and LibreOffice for opening
 `.pptx`/`.ppt`/`.odp` (`sudo apt install libreoffice-impress`).
 
 ## Layout

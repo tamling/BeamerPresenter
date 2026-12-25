@@ -152,7 +152,10 @@ PDF and a `.tex` file with the **same base name** sits next to it, the app reads
 your `\note{…}` text directly from the source and shows it in the notes pane.
 You can also do it the other way round — **open (or drop) the `.tex` itself**. The
 app opens the matching `<name>.pdf` beside it, or, if there isn't one, **compiles
-it** with a detected LaTeX engine (`latexmk`/`pdflatex`). If compilation fails (or
+it** with `pdflatex` (plus `bibtex` when the deck has a bibliography) — after
+asking, in a private copy of the folder, never with latexmk, so a downloaded deck
+cannot run code. Decks that need biber or makeindex are built outside the app;
+open their PDF. If compilation fails (or
 no LaTeX is installed) it offers to open the source in an editor (Sublime Text /
 VS Code / default):
 

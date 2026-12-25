@@ -1,5 +1,73 @@
 # Changelog
 
+## v7.9 — 2026-12-25
+
+A follow-up security review (21 Nov) found that opening an untrusted `.tex`
+could still run code on macOS and Linux, through latexmk itself; this release
+closes that and the review's other findings, and fixes three things you
+reported.
+
+### Breaking
+- **The app no longer uses latexmk.** latexmk parses the `.aux` file the
+  document writes, and two of its code paths run what they find there as shell
+  commands (`\@input{cmd|}`, `\bibstyle{";cmd;"}`) — `-norc`,
+  `-no-shell-escape` and the kpathsea limits do not stop it. Compiling a `.tex`
+  now means `pdflatex` (plus `bibtex` when the deck has a bibliography) run
+  directly. Decks that need biber, makeindex or custom latexmk rules have to be
+  built outside the app — open their PDF. Reproduced before the fix with
+  latexmk 4.83; the same attack leaves no trace now.
+
+### Security
+- **The app asks before it compiles a `.tex` or converts a PowerPoint/ODP
+  file** ("Compiling runs code from the document — only compile projects you
+  trust"), on every way in: Open, drop, Dock/Finder, recents and favourites
+  (macOS); open, drop and recents (Linux).
+- **Compiling happens in a private copy.** The deck's folder is copied into a
+  fresh 0700 temp folder — regular files and folders only, so symlinks (which
+  let a deck read dot files or write outside its folder despite
+  `openin_any=p`/`openout_any=p`), pipes and old `.aux`/`.bbl` files never
+  reach TeX — and only the finished PDF (and on Linux the `.nav`) comes back,
+  never through a symlink. A backtick or `$` in a folder name no longer
+  matters (it reached latexmk's shell string on Linux).
+- macOS: `<deck>.notes.txt` is never read or written through a symlink (a link
+  to `~/.ssh/id_rsa` used to be copied into the deck folder), and is only
+  written when the notes changed. Size limits on `.tex`/`.nav`/`.pptx` notes
+  now apply to the real file, not the link (a link to `/dev/zero` hung the app);
+  `.pptx` archives with symlinks or more than 2000 entries are refused. Many
+  `\note{}`s no longer slow opening down quadratically.
+- Linux: the LibreOffice profile no longer sits at a predictable path in the
+  shared `/tmp`; `read_text` no longer blocks forever on a FIFO and never
+  follows links; overlapping `.nav` ranges can't multiply into a hang; the
+  unused `tex_candidates` command is gone.
+- iPad remote: pairing codes have 6 digits, and the remote sends its proof
+  only to the presenter you pick — before, any nearby device advertising as a
+  presenter got a proof it could brute-force offline (protocol version 8; older
+  remotes are declined). Wrong codes from strangers no longer re-roll the code:
+  a device is ignored for a minute after 3 wrong tries. Known remaining limit:
+  someone nearby can still delay pairing with deliberate wrong tries, and
+  devices with the same name can only be told apart by order — a real fix
+  needs a QR-code secret.
+- CI: building and publishing are separate jobs, so the build never holds a
+  write token; releases are published only from `v*` tags and never overwrite
+  existing files; the pdf.js bundle is checked against npm's published
+  integrity hash on every build; `Tools/make_fonts.py` downloads into a private
+  temp folder from a pinned commit and checks each font's SHA-256.
+- `.github/dependabot.yml` was rejected by Dependabot (`increase` is not a
+  valid strategy for Cargo); it is `lockfile-only` now.
+
+### Fixed
+- **The blackout clock is readable on a background image.** It was a faint
+  grey over a lightly dimmed photo; it is now white with a soft shadow over a
+  darker centre, and a brighter grey on plain black (macOS, iPad; brighter on
+  Linux too).
+- **LibreOffice is found when it is installed.** The home screen checked only
+  once per window, so installing while the app ran never updated it; it now
+  re-checks whenever the app comes back to the front, also looks in
+  `~/Applications` and asks Launch Services for LibreOffice under another
+  name, and shows the found path as a tooltip.
+- **The menu-bar icon is Mina**, the cat from the app icon, as a template
+  image that follows light and dark menu bars.
+
 ## v7.8 — 2026-11-16
 
 **The control bar no longer breaks apart when the window is made narrow.**
