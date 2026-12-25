@@ -13,12 +13,18 @@ struct BlackoutView: View {
     var body: some View {
         GeometryReader { geo in
             let s = min(geo.size.width, geo.size.height)
+            let image = backgroundImage
+            let hasImage = image != nil
             ZStack {
                 Theme.blackout
-                if let image = backgroundImage {
+                if let image {
                     Image(uiImage: image).resizable().scaledToFill()
                         .frame(width: geo.size.width, height: geo.size.height).clipped()
-                    Color.black.opacity(0.45)
+                    // A bright photo needs real darkening behind the text: an
+                    // even scrim plus a soft pool of shade around the centre.
+                    Color.black.opacity(0.5)
+                    RadialGradient(colors: [.black.opacity(0.35), .clear],
+                                   center: .center, startRadius: 0, endRadius: s * 0.75)
                 }
                 VStack(spacing: s * 0.035) {
                     // Just the quiet pulsing dot — no label. Time-driven so the
@@ -36,13 +42,20 @@ struct BlackoutView: View {
                             .font(.display(s * 0.10))
                             .multilineTextAlignment(.center)
                             .foregroundStyle(.white)
+                            .shadow(color: hasImage ? Color.black.opacity(0.6) : Color.clear, radius: s * 0.012)
                             .padding(.horizontal, 40)
                     }
                     if showClock {
                         TimelineView(.periodic(from: .now, by: 1)) { _ in
                             Text(Self.clock())
                                 .font(.mono(s * (message.isEmpty ? 0.15 : 0.07), bold: true))
-                                .foregroundStyle(Theme.textFaint)
+                                // Near-white over a photo; a calm fixed grey on
+                                // black (the adaptive Theme.text* greys turn dark
+                                // in the light appearance, this screen does not).
+                                .foregroundStyle(hasImage ? Color.white.opacity(0.92)
+                                                          : Color(hex: 0xA4ADBA))
+                                .shadow(color: hasImage ? Color.black.opacity(0.6) : Color.clear,
+                                        radius: s * 0.012)
                         }
                     }
                 }

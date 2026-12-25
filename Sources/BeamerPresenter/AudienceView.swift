@@ -58,7 +58,12 @@ private struct BlackScreenView: View {
                         .scaledToFill()
                         .frame(width: geo.size.width, height: geo.size.height)
                         .clipped()
-                    Color.black.opacity(0.45)   // keep the text legible
+                    // A bright photo (sky, snow, a white slide) needs real
+                    // darkening behind the text: an even scrim plus a soft pool
+                    // of shade where the clock and message sit.
+                    Color.black.opacity(0.5)
+                    RadialGradient(colors: [.black.opacity(0.35), .clear],
+                                   center: .center, startRadius: 0, endRadius: s * 0.75)
                 }
 
                 VStack(spacing: s * 0.035) {
@@ -69,16 +74,31 @@ private struct BlackScreenView: View {
                             .font(.display(s * 0.10))
                             .multilineTextAlignment(.center)
                             .foregroundStyle(.white)
+                            .shadow(color: textShadow, radius: s * 0.012)
                     }
                     Text(now, style: .time)
                         .font(.mono(s * (hasMessage ? 0.07 : 0.15), bold: true))
-                        .foregroundStyle(Theme.textFaint)
+                        .foregroundStyle(clockColor)
+                        .shadow(color: textShadow, radius: s * 0.012)
                 }
                 .padding(s * 0.08)
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
         .onReceive(tick) { now = $0 }
+    }
+
+    /// Over a photo the clock is near-white so it holds up on any image; on
+    /// plain black a calm grey is enough. Fixed values, not the adaptive
+    /// `Theme.text*` ladder: this screen is black in the light appearance too,
+    /// where those turn dark grey.
+    private var clockColor: Color {
+        backgroundImage != nil ? .white.opacity(0.92) : Color(hex: 0xA4ADBA)
+    }
+
+    /// A soft dark halo that separates the text from bright image detail.
+    private var textShadow: Color {
+        backgroundImage != nil ? .black.opacity(0.6) : .clear
     }
 
     private var backgroundImage: NSImage? {

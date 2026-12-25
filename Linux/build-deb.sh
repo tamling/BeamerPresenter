@@ -75,7 +75,7 @@ Maintainer: beamerpresenter
 Priority: optional
 Section: education
 Depends: xdg-desktop-portal, libwebkit2gtk-4.1-0, libgtk-3-0
-Recommends: xdg-desktop-portal-gtk, libreoffice-impress, latexmk, texlive-latex-recommended
+Recommends: xdg-desktop-portal-gtk, libreoffice-impress, texlive-latex-base, texlive-latex-recommended
 Description: Present LaTeX Beamer PDFs with speaker notes
  Presenter console for LaTeX Beamer and PDF decks: current and next
  slide, speaker notes (from split PDFs, \note{} in the .tex, or
@@ -86,5 +86,8 @@ CONTROL
 OUT="target/release/bundle/deb"
 mkdir -p "$OUT"
 DEB="$OUT/BeamerPresenter_${VERSION}_${ARCH}.deb"
+# mktemp -d makes the stage 0700, and dpkg-deb records that as the mode of the
+# package root ("./"), which dpkg lint tools flag; packages ship it as 0755.
+chmod 755 "$STAGE"
 dpkg-deb --build --root-owner-group "$STAGE" "$DEB"
 echo; echo "Package:"; ls -1 "$DEB"

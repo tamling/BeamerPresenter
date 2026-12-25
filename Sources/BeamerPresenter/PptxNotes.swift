@@ -18,7 +18,7 @@ enum PptxNotes {
             .appendingPathComponent("pptx-notes-\(UUID().uuidString)")
         // Registered before extracting, so a run that fails part-way still cleans up.
         defer { try? FileManager.default.removeItem(at: dir) }
-        guard unzip(pptx, to: dir) else { return [:] }
+        guard archiveLooksSafe(pptx), unzip(pptx, to: dir) else { return [:] }
 
         // Slide order: r:id list in presentation.xml, resolved via its rels.
         guard let presentation = read(dir, "ppt/presentation.xml"),
@@ -48,6 +48,43 @@ enum PptxNotes {
     /// notes parts are a few KB.
     private static let maxEntryBlocks = 8192
     private static let maxEntryBytes = 4 << 20
+
+    /// A real deck has a few hundred parts; past this the archive is not unpacked.
+    private static let maxArchiveEntries = 2000
+    /// Caps the listing `archiveLooksSafe` reads (~80 bytes an entry).
+    private static let maxListingBytes = 1 << 20
+
+    /// Lists the archive first (`unzip -Z`, zipinfo's default format) and refuses
+    /// it when it has too many entries or holds any symbolic link: unzip
+    /// restores links, and a notes part that is a link to a file elsewhere would
+    /// otherwise be read through. An Office file never contains one.
+    private static func archiveLooksSafe(_ url: URL) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        process.arguments = ["-Z", url.path]
+        let pipe = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return false }
+        let handle = pipe.fileHandleForReading
+        var listing = Data()
+        while listing.count <= maxListingBytes,
+              let chunk = try? handle.read(upToCount: 1 << 16), !chunk.isEmpty {
+            listing.append(chunk)
+        }
+        if process.isRunning { process.terminate() }   // stopped reading at the cap
+        process.waitUntilExit()
+        guard listing.count <= maxListingBytes else { return false }
+
+        let text = String(decoding: listing, as: UTF8.self)
+        // Header: "Zip file size: N bytes, number of entries: M".
+        guard let marker = text.range(of: "number of entries: ") else { return false }
+        let count = Int(text[marker.upperBound...].prefix { $0.isNumber }) ?? Int.max
+        guard count <= maxArchiveEntries else { return false }
+        // Each entry line starts with its Unix mode string; `l` is a link.
+        return !text.split(separator: "\n").contains { $0.first == "l" }
+    }
 
     /// Extracts the parts `load` reads to `dir` using the system unzip.
     private static func unzip(_ url: URL, to dir: URL) -> Bool {
@@ -79,9 +116,10 @@ enum PptxNotes {
     private static func read(_ dir: URL, _ relative: String) -> String? {
         let url = dir.appendingPathComponent(relative)
         // Don't pull a hostile part into memory, and from there into the regexes.
-        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-              size <= maxEntryBytes else { return nil }
-        return try? String(contentsOf: url, encoding: .utf8)
+        // Sized on the open file, and never through a link: a size taken from
+        // the path is the link's own, so `/dev/zero` or a huge target passed.
+        guard let data = CappedFile.read(url, cap: maxEntryBytes, followLinks: false) else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 
     // MARK: - OOXML parsing (regex-based, like the TexNotes reader)

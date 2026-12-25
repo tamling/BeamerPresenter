@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-convert-office"
+description = "Enables the convert_office command without any pre-configured scope."
+commands.allow = ["convert_office"]
+
+[[permission]]
+identifier = "deny-convert-office"
+description = "Denies the convert_office command without any pre-configured scope."
+commands.deny = ["convert_office"]

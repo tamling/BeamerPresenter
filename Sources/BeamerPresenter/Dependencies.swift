@@ -1,10 +1,17 @@
 import Foundation
+import AppKit   // NSWorkspace, for locating LibreOffice via Launch Services
 
 /// Startup checks and on-demand LaTeX compilation. A LaTeX install lets the app
 /// compile a `.tex` to its PDF; nothing here is required to present a PDF.
 enum Dependencies {
-    /// LaTeX engines we consider, in order of preference.
-    private static let latexTools = ["latexmk", "pdflatex", "lualatex", "xelatex"]
+    /// The only LaTeX engine we run. Never latexmk: it parses the `.aux` a
+    /// document writes and passes names from it to Perl's `open` and to a shell,
+    /// so a deck could run commands through it (see `LatexBuild`). Not lualatex
+    /// either: `\directlua` gets Lua's `io.open`, which kpathsea's `openout_any`
+    /// does not check, so a deck could write anywhere (`--safer` breaks
+    /// luaotfload). Nor xelatex: it starts xdvipdfmx through a shell with the job
+    /// name in double quotes, so a file named `talk$(cmd).tex` runs `cmd`.
+    private static let latexTools = ["pdflatex"]
     /// Common install locations (MacTeX / TeX Live, Homebrew).
     static let searchDirs = [
         "/Library/TeX/texbin", "/usr/texbin",
@@ -24,76 +31,48 @@ enum Dependencies {
     }
 
     /// LibreOffice's `soffice` binary, used to convert PowerPoint/ODP to PDF.
+    /// Cheap enough to call on every window appear / app activation, so an
+    /// install made while the app is running is picked up without a relaunch.
     static func soffice() -> String? {
-        let candidates = [
-            "/Applications/LibreOffice.app/Contents/MacOS/soffice",
-            "/opt/homebrew/bin/soffice", "/usr/local/bin/soffice",
-            "/Applications/OpenOffice.app/Contents/MacOS/soffice",
+        let fm = FileManager.default
+        let inside = "Contents/MacOS/soffice"
+        let userApps = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Applications", isDirectory: true).path
+        var candidates = [
+            "/Applications/LibreOffice.app/\(inside)",
+            "\(userApps)/LibreOffice.app/\(inside)",
         ]
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+        candidates += searchDirs.map { "\($0)/soffice" }
+        candidates.append("/Applications/OpenOffice.app/\(inside)")
+        if let found = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) { return found }
+
+        // Last resort: Launch Services knows copies that were renamed (e.g.
+        // "LibreOffice 24.8.app"). It also lists apps merely sitting in
+        // ~/Downloads or an unpacked archive, which we would then run without
+        // Gatekeeper ever seeing them — so only trust hits inside an
+        // Applications folder, the same places the fixed paths above trust.
+        guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "org.libreoffice.script")
+        else { return nil }
+        let appPath = app.resolvingSymlinksInPath().standardizedFileURL.path
+        let trusted = ["/Applications/", userApps + "/"].contains { appPath.hasPrefix($0) }
+        let binary = "\(appPath)/\(inside)"
+        return trusted && fm.isExecutableFile(atPath: binary) ? binary : nil
     }
 
     enum CompileResult {
         case success(URL)     // the produced PDF
+        case successWithWarning(URL, String)  // the PDF, plus something to tell the user
         case failure(String)  // a (truncated) log to show
     }
 
-    /// How long a child may run before we kill it. Generous on purpose: a first
-    /// lualatex run on a figure-heavy deck legitimately takes minutes.
-    private static let childTimeout: TimeInterval = 600
-    /// How much of a child's output we hold on to while it runs.
-    private static let logTailLimit = 64 * 1024
-
-    /// The last `logTailLimit` bytes of a child's output, collected as it runs.
-    private final class LogTail: @unchecked Sendable {
-        private let lock = NSLock()
-        private var data = Data()
-
-        func append(_ chunk: Data) {
-            lock.lock()
-            data.append(chunk)
-            let limit = Dependencies.logTailLimit
-            if data.count > limit { data.removeFirst(data.count - limit) }
-            lock.unlock()
-        }
-
-        /// Decoded leniently — the tail can start mid-character.
-        var text: String {
-            lock.lock()
-            defer { lock.unlock() }
-            return String(decoding: data, as: UTF8.self)
-        }
-    }
-
-    /// Waits for `process` while draining `pipe`, and returns the log tail to show
-    /// if it failed. Only the last bytes are kept, so a deck that floods its output
-    /// cannot grow the app without bound, and a child that outlives `childTimeout`
-    /// is killed instead of hanging the caller forever.
+    /// Waits for `process` while draining `pipe` (see `ChildProcess.wait`), and
+    /// returns the log tail to show if it failed.
     private static func waitForOutput(_ process: Process, draining pipe: Pipe,
                                       name: String) -> String {
-        let handle = pipe.fileHandleForReading
-        let tail = LogTail()
-        // Drained off this thread: latexmk's own children can keep the pipe open
-        // after it is killed, so the read must never be what we wait on.
-        let drained = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
-            while let chunk = try? handle.read(upToCount: 1 << 16), !chunk.isEmpty {
-                tail.append(chunk)
-            }
-            drained.signal()
-        }
-        var timedOut = false
-        if drained.wait(timeout: .now() + childTimeout) == .timedOut {
-            timedOut = true
-            if process.isRunning { process.terminate() }
-            if drained.wait(timeout: .now() + 5) == .timedOut, process.isRunning {
-                _ = kill(process.processIdentifier, SIGKILL)
-            }
-        }
-        process.waitUntilExit()
-        let log = String(tail.text.suffix(1500))
+        let (log, timedOut) = ChildProcess.wait(process, draining: pipe,
+                                                until: .now() + ChildProcess.timeout)
         return timedOut
-            ? "Stopped \(name) after \(Int(childTimeout / 60)) minutes.\n\n" + log
+            ? "Stopped \(name) after \(Int(ChildProcess.timeout / 60)) minutes.\n\n" + log
             : log
     }
 
@@ -112,7 +91,8 @@ enum Dependencies {
         process.standardOutput = pipe
         process.standardError = pipe
         let pdf = dir.appendingPathComponent(input.deletingPathExtension().lastPathComponent + ".pdf")
-        // See compile(): an older sibling PDF must not pass as this run's output.
+        // Remembered before the run: an older sibling PDF from an earlier conversion
+        // must not pass as this run's output.
         let pdfWasModified = modificationDate(of: pdf)
 
         do { try process.run() } catch {
@@ -147,112 +127,14 @@ enum Dependencies {
             .appendingPathComponent("beamerpresenter-soffice", isDirectory: true)
     }
 
-    /// A fresh, empty folder to run latexmk from, or `nil` if it can't be made.
-    private static func scratchDir() -> URL? {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("latexmk-\(UUID().uuidString)")
-        do { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
-        catch { return nil }
-        return dir
-    }
-
-    /// `-r` arguments putting the user's own latexmk config back after `-norc`.
-    private static func userRCArguments() -> [String] {
-        let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser
-        let config = ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"]
-            .map { URL(fileURLWithPath: $0) } ?? home.appendingPathComponent(".config")
-        return [config.appendingPathComponent("latexmk/latexmkrc"),
-                home.appendingPathComponent(".latexmkrc")]
-            .filter { fm.isReadableFile(atPath: $0.path) }
-            .flatMap { ["-r", $0.path] }
-    }
-
-    /// Compiles `texURL` with the given engine, writing beside the file. Runs
+    /// Compiles `texURL` with the given engine in a private copy of its folder
+    /// and puts only the PDF back beside it (see `LatexBuild`). Runs
     /// synchronously — call it off the main actor.
     static func compile(texURL: URL, engine: (name: String, path: String)) -> CompileResult {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: engine.path)
-        // A downloaded deck's own folder is attacker-controlled, and latexmk runs a
-        // `latexmkrc`/`.latexmkrc` found in its working directory as Perl. So latexmk
-        // works in an empty scratch folder and `-cd` moves it into the deck for the
-        // compile itself; `-norc` (first, as latexmk requires) backs that up, and the
-        // user's own rc file goes back in explicitly. The direct engines read no rc
-        // file, so they keep working in the deck's folder as before.
-        let scratch = engine.name == "latexmk" ? scratchDir() : nil
-        defer { if let scratch { try? FileManager.default.removeItem(at: scratch) } }
-        if engine.name == "latexmk" {
-            // latexmk builds the engine command as a shell string, so a path the
-            // shell would expand is both unusable and unsafe.
-            if texURL.path.contains(where: { $0 == "$" || $0 == "`" }) {
-                return .failure("latexmk cannot be run on a path containing $ or `. "
-                                + "Move the file, or compile it by hand.")
-            }
-            process.currentDirectoryURL = scratch ?? texURL.deletingLastPathComponent()
-            process.arguments = ["-norc"] + userRCArguments()
-                + ["-cd", "-pdf", "-interaction=nonstopmode", "-halt-on-error", texURL.path]
-        } else {
-            process.currentDirectoryURL = texURL.deletingLastPathComponent()
-            // Anchored, so a deck named `-foo.tex` cannot pose as an option.
-            let file = "./" + texURL.lastPathComponent
-            process.arguments = ["-interaction=nonstopmode", "-halt-on-error", file]
+        switch LatexBuild.build(texURL: texURL, engine: engine, searchDirs: searchDirs) {
+        case .success(let pdf): return .success(pdf)
+        case .successWithWarning(let pdf, let warning): return .successWithWarning(pdf, warning)
+        case .failure(let message): return .failure(message)
         }
-
-        // latexmk shells out to pdflatex etc., so make sure the TeX bin is on PATH.
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = searchDirs.joined(separator: ":") + ":" + (env["PATH"] ?? "")
-        // kpathsea takes these from the environment, so they bind the engines latexmk
-        // spawns too: hold shell escape at TeX Live's restricted default even where
-        // texmf.cnf opened it up, and keep a deck from reading dot files or writing
-        // outside its own folder.
-        env["shell_escape"] = "p"
-        env["openin_any"] = "r"
-        env["openout_any"] = "p"
-        process.environment = env
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-
-        let pdf = texURL.deletingPathExtension().appendingPathExtension("pdf")
-        // Remembered before the run: an existing PDF from an earlier build is
-        // exactly what a failed compile would otherwise be mistaken for.
-        let pdfWasModified = modificationDate(of: pdf)
-
-        do { try process.run() } catch {
-            return .failure("Could not start \(engine.name): \(error.localizedDescription)")
-        }
-        let log = waitForOutput(process, draining: pipe, name: engine.name)
-
-        // Beamer can exit non-zero yet still produce a usable PDF, so the exit
-        // status alone does not decide — but the PDF has to be one this run wrote.
-        // A stale sibling left over from an older build is a failure, not a result.
-        if FileManager.default.fileExists(atPath: pdf.path),
-           modificationDate(of: pdf) != pdfWasModified || process.terminationStatus == 0 {
-            return .success(pdf)
-        }
-
-        // A deck that carries its own latexmkrc (a legitimate pattern for $pdf_mode
-        // or custom dependencies) now builds without it, because running it would be
-        // running the deck's own code. Say so, or the failure looks inexplicable.
-        let skippedRC = engine.name == "latexmk" ? localRCNote(beside: texURL) : ""
-
-        if log.isEmpty {
-            return .failure("\(engine.name) exited with status \(process.terminationStatus) "
-                            + "and produced no PDF." + skippedRC)
-        }
-        return .failure(log + skippedRC)
-    }
-
-    /// A line to append to a failed latexmk log when the deck brought its own rc
-    /// file, which is deliberately not run. Empty when there is none.
-    private static func localRCNote(beside texURL: URL) -> String {
-        let dir = texURL.deletingLastPathComponent()
-        let found = ["latexmkrc", ".latexmkrc"]
-            .first { FileManager.default.isReadableFile(atPath: dir.appendingPathComponent($0).path) }
-        guard let found else { return "" }
-        return "\n\nNote: this folder contains a \(found), which BeamerPresenter does not run — "
-            + "latexmk rc files are Perl, and a deck's folder is not a safe place to take code from. "
-            + "If you trust it, compile the deck once in a terminal and open the PDF instead."
     }
 }

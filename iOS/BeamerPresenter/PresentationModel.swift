@@ -245,9 +245,15 @@ final class PresentationModel: ObservableObject {
 
     // MARK: - Loading
 
+    /// Upper bound on the pages a deck may have, as on macOS (`PDFModel`). A
+    /// crafted PDF can declare millions of pages in a few megabytes; walking them
+    /// all in `detectSplitNotes` would wedge the app before a slide is shown.
+    static let maxPageCount = 10_000
+
     func open(url: URL) {
         let scoped = url.startAccessingSecurityScopedResource()
-        guard let doc = PDFDocument(url: url), doc.pageCount > 0 else {
+        guard let doc = PDFDocument(url: url), doc.pageCount > 0,
+              doc.pageCount <= Self.maxPageCount else {
             if scoped { url.stopAccessingSecurityScopedResource() }
             return
         }

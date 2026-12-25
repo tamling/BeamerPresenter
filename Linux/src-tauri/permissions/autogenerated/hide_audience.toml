@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-hide-audience"
+description = "Enables the hide_audience command without any pre-configured scope."
+commands.allow = ["hide_audience"]
+
+[[permission]]
+identifier = "deny-hide-audience"
+description = "Denies the hide_audience command without any pre-configured scope."
+commands.deny = ["hide_audience"]

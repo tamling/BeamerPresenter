@@ -81,6 +81,8 @@ cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/BeamerPresenter.icns "$APP/Contents/Resources/BeamerPresenter.icns"
 # Light Dock icon, swapped in at runtime for the Paper appearance.
 cp Resources/AppIconLight.png "$APP/Contents/Resources/AppIconLight.png"
+# Menu-bar template image (Mina's head); AppDelegate falls back to an SF Symbol.
+cp Resources/StatusIcon.png Resources/StatusIcon@2x.png "$APP/Contents/Resources/"
 # Bundle the Night Console fonts (registered via ATSApplicationFontsPath = Fonts).
 [ -d Resources/Fonts ] && cp -R Resources/Fonts "$APP/Contents/Resources/Fonts"
 printf 'APPL????' > "$APP/Contents/PkgInfo"

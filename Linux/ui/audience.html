@@ -19,8 +19,11 @@
                  box-shadow: 0 0 8px rgba(91,208,138,.7);
                  animation: pulse 2.8s ease-in-out infinite; }
     @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .2; } }
+    /* A fixed calm grey (the macOS blackout clock's colour), not --text-faint:
+       that was too dim to read across a room, and the theme greys change with
+       the appearance while this screen is always black. */
     #black-clock { font-family: var(--font-mono); font-weight: 700; font-size: 15vmin;
-                   color: var(--text-faint); }
+                   color: #A4ADBA; }
   </style>
 </head>
 <body>

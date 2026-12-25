@@ -222,6 +222,7 @@ final class PresentationState: ObservableObject {
         recordCurrentSession()
         saveScratch()
         scratch = ""
+        scratchSaved = ""
         scratchLoaded = false
         sourceURL = nil
         slideDoc = nil
@@ -293,30 +294,60 @@ final class PresentationState: ObservableObject {
     /// are never silently destroyed.
     private var scratchLoaded = false
 
+    /// The notes text as it is on disk (empty for no file), so `saveScratch`
+    /// writes only what was actually typed — never a file merely because a deck
+    /// was opened or closed.
+    private var scratchSaved = ""
+
+    /// Scratch notes are typed text; a larger file is not the app's own.
+    private static let maxScratchBytes = 4 << 20
+
+    /// Whether something is at the notes path, and whether it is a regular file —
+    /// the entry itself, never what a symbolic link there points at.
+    private func scratchEntry(_ url: URL) -> (exists: Bool, regular: Bool) {
+        guard let st = FileType.lstatus(url.path) else { return (false, false) }
+        return (true, FileType.isRegular(st))
+    }
+
     private func loadScratch() {
-        if let url = scratchURL, let text = try? String(contentsOf: url, encoding: .utf8) {
+        scratch = ""
+        scratchSaved = ""
+        guard let url = scratchURL else { scratchLoaded = false; return }
+        let entry = scratchEntry(url)
+        guard entry.exists else { scratchLoaded = true; return }   // none yet: the path is ours
+        // Read only a regular file, and never through a link: a `.notes.txt`
+        // linked to ~/.ssh/id_rsa was read and then written back into the
+        // deck's folder as a plain file. Anything else counts as unreadable,
+        // so it is moved aside rather than overwritten.
+        if entry.regular,
+           let data = CappedFile.read(url, cap: Self.maxScratchBytes, followLinks: false),
+           let text = String(data: data, encoding: .utf8) {
             scratch = text
+            scratchSaved = text
             scratchLoaded = true
         } else {
-            scratch = ""
-            scratchLoaded = scratchURL.map { !FileManager.default.fileExists(atPath: $0.path) } ?? false
+            scratchLoaded = false
         }
     }
 
     func saveScratch() {
-        guard let url = scratchURL else { return }
+        guard let url = scratchURL, scratch != scratchSaved else { return }
         let fm = FileManager.default
+        let entry = scratchEntry(url)
         if scratch.isEmpty {
             // Clean up only a regular notes file the app itself read or wrote.
-            guard scratchLoaded,
-                  (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
-            else { return }
+            guard scratchLoaded, entry.regular else { return }
             do { try fm.trashItem(at: url, resultingItemURL: nil) }
             catch { try? fm.removeItem(at: url) }   // volumes without a Trash
+            if !scratchEntry(url).exists { scratchSaved = "" }
         } else {
-            if !scratchLoaded, fm.fileExists(atPath: url.path),
-               !moveScratchAside(url) { return }
-            try? scratch.write(to: url, atomically: true, encoding: .utf8)
+            if !scratchLoaded, entry.exists, !moveScratchAside(url) { return }
+            // Atomic: written beside and renamed over, which replaces the entry
+            // itself rather than writing through it.
+            if (try? scratch.write(to: url, atomically: true, encoding: .utf8)) != nil {
+                scratchSaved = scratch
+                scratchLoaded = true
+            }
         }
     }
 

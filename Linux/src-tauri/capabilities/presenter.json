@@ -1,0 +1,21 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "presenter-commands",
+  "description": "The console window: every app command (open, compile, convert, notes, audience control).",
+  "windows": ["presenter"],
+  "permissions": [
+    "allow-pick-file",
+    "allow-file-exists",
+    "allow-allow-deck",
+    "allow-read-text",
+    "allow-compile-tex",
+    "allow-latex-engine",
+    "allow-convert-office",
+    "allow-office-engine",
+    "allow-pptx-notes",
+    "allow-show-audience",
+    "allow-hide-audience",
+    "allow-toggle-audience-fullscreen",
+    "allow-quit-app"
+  ]
+}

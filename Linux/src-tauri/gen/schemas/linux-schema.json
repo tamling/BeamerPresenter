@@ -177,6 +177,162 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the allow_deck command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-allow-deck",
+          "markdownDescription": "Enables the allow_deck command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the compile_tex command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-compile-tex",
+          "markdownDescription": "Enables the compile_tex command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the convert_office command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-convert-office",
+          "markdownDescription": "Enables the convert_office command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the file_exists command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-file-exists",
+          "markdownDescription": "Enables the file_exists command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the hide_audience command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-hide-audience",
+          "markdownDescription": "Enables the hide_audience command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the latex_engine command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-latex-engine",
+          "markdownDescription": "Enables the latex_engine command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the office_engine command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-office-engine",
+          "markdownDescription": "Enables the office_engine command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the pick_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-pick-file",
+          "markdownDescription": "Enables the pick_file command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the pptx_notes command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-pptx-notes",
+          "markdownDescription": "Enables the pptx_notes command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the quit_app command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-quit-app",
+          "markdownDescription": "Enables the quit_app command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the read_text command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-read-text",
+          "markdownDescription": "Enables the read_text command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the show_audience command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-show-audience",
+          "markdownDescription": "Enables the show_audience command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the toggle_audience_fullscreen command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-toggle-audience-fullscreen",
+          "markdownDescription": "Enables the toggle_audience_fullscreen command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the allow_deck command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-allow-deck",
+          "markdownDescription": "Denies the allow_deck command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the compile_tex command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-compile-tex",
+          "markdownDescription": "Denies the compile_tex command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the convert_office command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-convert-office",
+          "markdownDescription": "Denies the convert_office command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the file_exists command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-file-exists",
+          "markdownDescription": "Denies the file_exists command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the hide_audience command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-hide-audience",
+          "markdownDescription": "Denies the hide_audience command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the latex_engine command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-latex-engine",
+          "markdownDescription": "Denies the latex_engine command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the office_engine command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-office-engine",
+          "markdownDescription": "Denies the office_engine command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the pick_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-pick-file",
+          "markdownDescription": "Denies the pick_file command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the pptx_notes command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-pptx-notes",
+          "markdownDescription": "Denies the pptx_notes command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the quit_app command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-quit-app",
+          "markdownDescription": "Denies the quit_app command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the read_text command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-read-text",
+          "markdownDescription": "Denies the read_text command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the show_audience command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-show-audience",
+          "markdownDescription": "Denies the show_audience command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the toggle_audience_fullscreen command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-toggle-audience-fullscreen",
+          "markdownDescription": "Denies the toggle_audience_fullscreen command without any pre-configured scope."
+        },
+        {
           "description": "Default core plugins set.\n#### This default permission set includes:\n\n- `core:path:default`\n- `core:event:default`\n- `core:window:default`\n- `core:webview:default`\n- `core:app:default`\n- `core:image:default`\n- `core:resources:default`\n- `core:menu:default`\n- `core:tray:default`",
           "type": "string",
           "const": "core:default",

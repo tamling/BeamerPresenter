@@ -127,26 +127,84 @@
   const hideHud = () => el("hud").classList.remove("active");
   el("hud-close").addEventListener("click", hideHud);
 
+  // Compiling a .tex or converting a PowerPoint runs code from the document,
+  // so every route into compile_tex / convert_office — the Open dialog, a drop,
+  // a recent — passes through this prompt first. It answers false on Cancel or
+  // Escape.
+  let trustAnswer = null;   // resolves the open prompt, while there is one
+
+  function askTrust(kind, name) {
+    const compile = kind === "compile";
+    el("trust-title").textContent = `${compile ? "Compile" : "Convert"} ${name}?`;
+    el("trust-detail").textContent = compile
+      ? "Compiling runs code from the document. Only compile projects you trust."
+      : "Converting opens the document in LibreOffice, which can run code from it. " +
+        "Only convert files you trust.";
+    el("trust-ok").textContent = compile ? "Compile" : "Convert";
+    el("trust-dialog").style.display = "flex";
+    el("trust-cancel").focus();   // the safe answer is the default one
+    return new Promise((resolve) => { trustAnswer = resolve; });
+  }
+  function answerTrust(ok) {
+    if (!trustAnswer) return;
+    const resolve = trustAnswer;
+    trustAnswer = null;
+    el("trust-dialog").style.display = "none";
+    resolve(ok);
+  }
+  el("trust-ok").addEventListener("click", () => answerTrust(true));
+  el("trust-cancel").addEventListener("click", () => answerTrust(false));
+  // Capture phase: while the prompt is up it owns the keyboard. Escape cancels;
+  // Tab, Enter and Space stay with its buttons; nothing reaches the console.
+  document.addEventListener("keydown", (e) => {
+    if (!trustAnswer) return;
+    if (e.key === "Tab" || e.key === "Enter" || e.key === " ") return;
+    if (e.key === "Escape") answerTrust(false);
+    e.preventDefault();
+    e.stopPropagation();
+  }, true);
+
+  // One open at a time: a drop or click while the prompt, a compile or a
+  // conversion is in progress is refused rather than queued behind it.
+  let opening = false;
+
   // A picked/dropped file: a .pdf directly; a .tex via its sibling PDF or by
   // compiling it; a PowerPoint/ODP via its sibling PDF or a LibreOffice
   // conversion (mirrors the macOS open flow).
   async function openAny(path) {
+    if (opening) return;
+    opening = true;
+    try {
+      await openAnyNow(path);
+    } finally {
+      opening = false;
+    }
+  }
+
+  async function openAnyNow(path) {
     const lower = path.toLowerCase();
-    const viaSiblingOr = async (extRe, title, detail, command, arg) => {
+    const name = path.split("/").pop();
+    const viaSiblingOr = async (extRe, kind, title, detail, command, arg) => {
       const sibling = path.replace(extRe, ".pdf");
       if (await invoke("file_exists", { path: sibling })) return openPDF(sibling);
+      if (!(await askTrust(kind, name))) return;
       hud(title, detail);
-      const result = await invoke(command, arg);
+      let result;
+      try {
+        result = await invoke(command, arg);
+      } catch (e) {
+        result = { ok: false, log: String(e) };
+      }
       hideHud();
       if (result.ok) return openPDF(result.pdf_path);
-      hud(`Could not open ${path.split("/").pop()}`, result.log, true);
+      hud(`Could not open ${name}`, result.log, true);
     };
     if (lower.endsWith(".tex")) {
-      return viaSiblingOr(/\.tex$/i, `Compiling ${path.split("/").pop()}…`,
+      return viaSiblingOr(/\.tex$/i, "compile", `Compiling ${name}…`,
         "Running LaTeX…", "compile_tex", { texPath: path });
     }
     if (/\.(pptx|ppt|odp)$/.test(lower)) {
-      return viaSiblingOr(/\.(pptx|ppt|odp)$/i, `Converting ${path.split("/").pop()}…`,
+      return viaSiblingOr(/\.(pptx|ppt|odp)$/i, "convert", `Converting ${name}…`,
         "Using LibreOffice…", "convert_office", { path });
     }
     if (lower.endsWith(".pdf")) return openPDF(path);
@@ -186,6 +244,10 @@
     pushState();
     await invoke("show_audience");
     renderAll();
+    if (state.count > MAX_THUMB_CELLS) {
+      hud("Very long document", `The strip and the overview show the first ${MAX_THUMB_CELLS} ` +
+        `of ${state.count} pages. Use the arrow keys, Home and End to reach the rest.`, true);
+    }
   }
 
   function closeDeck() {
@@ -593,12 +655,18 @@
       stripBucket() * Slides.slideAspect(), stripBucket(),
       state.split ? "left" : "full"));
 
+  /// The strip and the overview build one DOM cell per page; past this many a
+  /// crafted PDF would just be a way to freeze the window, so the rest of the
+  /// deck is reached with the keyboard (openPDF says so).
+  const MAX_THUMB_CELLS = 5000;
+  const thumbCount = () => Math.min(state.count, MAX_THUMB_CELLS);
+
   function buildStrip() {
     const strip = el("strip");
     stripThumbs.clear();
     strip.innerHTML = "";
     strip.style.setProperty("--thumb-aspect", String(Slides.slideAspect()));
-    for (let i = 0; i < state.count; i++) {
+    for (let i = 0; i < thumbCount(); i++) {
       const cell = document.createElement("div");
       cell.className = "strip-cell";
       cell.dataset.page = String(i);
@@ -718,7 +786,7 @@
     const grid = el("ov-grid");
     overviewThumbs.clear();
     grid.innerHTML = "";
-    for (let i = 0; i < state.count; i++) {
+    for (let i = 0; i < thumbCount(); i++) {
       const cell = document.createElement("div");
       cell.className = "ov-cell";
       cell.dataset.page = String(i);
@@ -891,6 +959,6 @@
   el("theme-btn").addEventListener("click", toggleTheme);
   el("theme-btn-console").addEventListener("click", toggleTheme);
 
-  el("version").textContent = "BeamerPresenter 7.8 · Linux";
+  el("version").textContent = "BeamerPresenter 7.9 · Linux";
   renderRecents();
 })();
