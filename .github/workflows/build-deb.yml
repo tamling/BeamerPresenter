@@ -109,7 +109,12 @@ jobs:
           else
               tag="v$VERSION"
               # Commit the version tag points at, empty if there is no such tag.
-              at="$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha 2>/dev/null || true)"
+              # Go by gh's exit status: on a 404 it prints the error body to
+              # stdout, which would otherwise read as a commit and send a new
+              # version to the pre-release (that is what happened to 7.10).
+              if ! at="$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha 2>/dev/null)"; then
+                  at=""
+              fi
               if [ -z "$at" ] || [ "$at" = "$GITHUB_SHA" ]; then
                   mode=version   # new version, or the other workflow just made it
               else

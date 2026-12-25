@@ -959,6 +959,6 @@
   el("theme-btn").addEventListener("click", toggleTheme);
   el("theme-btn-console").addEventListener("click", toggleTheme);
 
-  el("version").textContent = "BeamerPresenter 7.10 · Linux";
+  el("version").textContent = "BeamerPresenter 7.11 · Linux";
   renderRecents();
 })();
