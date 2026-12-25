@@ -2,9 +2,11 @@ name: macOS app
 
 # The macOS target cannot be compiled anywhere but on macOS — AppKit, SwiftUI and
 # PDFKit do not exist elsewhere — so this is the only place it is type-checked at
-# all. It runs on every push that touches the macOS sources, and attaches a
-# ready-to-run .app to the release when a vX.Y.Z tag is pushed (tag pushes
-# ignore the paths filter below, so every release tag gets one).
+# all. It runs on every push that touches the macOS sources and attaches a
+# ready-to-run .app to the release of that push — a new version on main, the
+# "main (latest)" pre-release otherwise, or a pushed vX.Y.Z tag (tag pushes
+# ignore the paths filter below, so every release tag gets one). A version bump
+# always touches Resources/Info.plist, so every new version gets an .app.
 on:
   push:
     branches: [main, "claude/**"]
@@ -28,6 +30,8 @@ jobs:
     runs-on: macos-latest
     permissions:
       contents: read
+    outputs:
+      version: ${{ steps.zip.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -59,6 +63,7 @@ jobs:
           codesign --verify --verbose "build/BeamerPresenter.app"
 
       - name: Zip it
+        id: zip
         # ditto keeps the bundle's symlinks and resource forks; zip(1) does not.
         run: |
           V="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" \
@@ -72,6 +77,7 @@ jobs:
           fi
           ditto -c -k --sequesterRsrc --keepParent \
             build/BeamerPresenter.app "BeamerPresenter-$V-macOS.zip"
+          echo "version=$V.0" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -79,16 +85,16 @@ jobs:
           path: BeamerPresenter-*-macOS.zip
           if-no-files-found: error
 
-  # Only a pushed release tag publishes; main and claude/** pushes just keep the
-  # zip as a workflow artifact. This job holds the write token, so it only
-  # downloads the build job's artifact and runs the pinned release action — no
-  # checkout, no repo code.
+  # Pushes to main and release tags publish (see "Decide where to publish");
+  # claude/** pushes just keep the zip as a workflow artifact. This job holds
+  # the write token, so it only downloads the build job's artifact and runs the
+  # pinned release action — no checkout, no repo code.
   publish:
     needs: build
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
-    # build-deb.yml publishes to the same tag. Sharing this group makes the
-    # two publish jobs run one after the other, so only the first creates the
+    # build-deb.yml publishes the same push. Sharing this group makes the two
+    # publish jobs run one after the other, so only the first creates the
     # release and the second just attaches its file (no 422 already_exists).
     concurrency:
       group: release-${{ github.ref_name }}
@@ -101,12 +107,64 @@ jobs:
           name: BeamerPresenter-macOS
           path: dist
 
+      # Where this build goes. A tag push publishes to that tag. A push to main
+      # publishes a new version as release v<version> at this commit; once that
+      # release exists for an earlier commit, the build goes to the "main
+      # (latest)" pre-release instead, so a published version's files never
+      # change after the fact. Only the GitHub API is used here — no checkout.
+      - name: Decide where to publish
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+              mode=version tag="$GITHUB_REF_NAME"
+          else
+              tag="v$VERSION"
+              # Commit the version tag points at, empty if there is no such tag.
+              at="$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha 2>/dev/null || true)"
+              if [ -z "$at" ] || [ "$at" = "$GITHUB_SHA" ]; then
+                  mode=version   # new version, or the other workflow just made it
+              else
+                  mode=rolling tag=main-latest
+                  if gh api "repos/$GH_REPO/git/ref/tags/$tag" --silent 2>/dev/null; then
+                      gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$tag" \
+                          -f sha="$GITHUB_SHA" -F force=true --silent
+                  else
+                      gh api -X POST "repos/$GH_REPO/git/refs" \
+                          -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent
+                  fi
+              fi
+          fi
+          echo "Publishing to $tag ($mode)"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
       - name: Attach to the release
+        if: steps.decide.outputs.mode == 'version'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
-          # The build job already failed unless the tag is v<app version>.0.
-          tag_name: ${{ github.ref_name }}
+          # A tag push already failed in the build job unless it is v<app version>.0.
+          tag_name: ${{ steps.decide.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: BeamerPresenter ${{ needs.build.outputs.version }}
           files: dist/BeamerPresenter-*-macOS.zip
           fail_on_unmatched_files: true
           # Never replace a file already attached to a release.
           overwrite_files: false
+
+      - name: Update the main (latest) pre-release
+        if: steps.decide.outputs.mode == 'rolling'
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: main-latest
+          name: BeamerPresenter main (latest build)
+          body: "Untagged build of main at ${{ github.sha }}, replaced on every push to main that does not change the version. Not meant for a talk — use the latest numbered release."
+          prerelease: true
+          make_latest: false
+          files: dist/BeamerPresenter-*-macOS.zip
+          fail_on_unmatched_files: true
+          overwrite_files: true

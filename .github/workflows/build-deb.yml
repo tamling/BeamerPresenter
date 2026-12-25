@@ -69,18 +69,16 @@ jobs:
           path: Linux/src-tauri/target/release/bundle/deb/*.deb
           if-no-files-found: error
 
-  # Only a pushed vX.Y.Z tag publishes. Pushes to main just leave the .deb as a
-  # workflow artifact: publishing from main used to overwrite the assets of an
-  # already-released version whenever main moved on without a version bump.
-  # This job holds the write token, so it only downloads the artifact the build
-  # job made and hands it to the pinned release action — no checkout, no repo
-  # code.
+  # Every push to main and every vX.Y.Z tag publishes (see "Decide where to
+  # publish"). This job holds the write token, so it only downloads the artifact
+  # the build job made and hands it to the pinned release action — no checkout,
+  # no repo code.
   publish:
     needs: deb
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
-    # build-macos.yml publishes to the same tag. Sharing this group makes the
-    # two publish jobs run one after the other, so only the first creates the
+    # build-macos.yml publishes the same push. Sharing this group makes the two
+    # publish jobs run one after the other, so only the first creates the
     # release and the second just attaches its file (no 422 already_exists).
     concurrency:
       group: release-${{ github.ref_name }}
@@ -93,13 +91,64 @@ jobs:
           name: BeamerPresenter-deb
           path: dist
 
+      # Where this build goes. A tag push publishes to that tag. A push to main
+      # publishes a new version as release v<version> at this commit; once that
+      # release exists for an earlier commit, the build goes to the "main
+      # (latest)" pre-release instead, so a published version's files never
+      # change after the fact. Only the GitHub API is used here — no checkout.
+      - name: Decide where to publish
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.deb.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+              mode=version tag="$GITHUB_REF_NAME"
+          else
+              tag="v$VERSION"
+              # Commit the version tag points at, empty if there is no such tag.
+              at="$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha 2>/dev/null || true)"
+              if [ -z "$at" ] || [ "$at" = "$GITHUB_SHA" ]; then
+                  mode=version   # new version, or the other workflow just made it
+              else
+                  mode=rolling tag=main-latest
+                  if gh api "repos/$GH_REPO/git/ref/tags/$tag" --silent 2>/dev/null; then
+                      gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$tag" \
+                          -f sha="$GITHUB_SHA" -F force=true --silent
+                  else
+                      gh api -X POST "repos/$GH_REPO/git/refs" \
+                          -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent
+                  fi
+              fi
+          fi
+          echo "Publishing to $tag ($mode)"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
       - name: Publish release with .deb
+        if: steps.decide.outputs.mode == 'version'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
-          # The build job already failed unless the tag is v<app version>.
-          tag_name: ${{ github.ref_name }}
+          # A tag push already failed in the build job unless it is v<app version>.
+          tag_name: ${{ steps.decide.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: BeamerPresenter ${{ needs.deb.outputs.version }}
           files: dist/*.deb
           fail_on_unmatched_files: true
           # Never replace a file already attached to a release.
           overwrite_files: false
+
+      - name: Update the main (latest) pre-release
+        if: steps.decide.outputs.mode == 'rolling'
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: main-latest
+          name: BeamerPresenter main (latest build)
+          body: "Untagged build of main at ${{ github.sha }}, replaced on every push to main that does not change the version. Not meant for a talk — use the latest numbered release."
+          prerelease: true
+          make_latest: false
+          files: dist/*.deb
+          fail_on_unmatched_files: true
+          overwrite_files: true
