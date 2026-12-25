@@ -15,8 +15,7 @@ struct WelcomeView: View {
     @State private var dropTargeted = false
     @State private var statsTick = 0
     @State private var latexEngine: String?
-    @State private var hasLibreOffice = false
-    @State private var checkedDeps = false
+    @State private var sofficePath: String?
     @ObservedObject private var chrome = WindowChrome.shared
 
     var body: some View {
@@ -101,11 +100,26 @@ struct WelcomeView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .onAppear {
-            guard !checkedDeps else { return }
-            checkedDeps = true
-            latexEngine = Dependencies.latexEngine()?.name
-            hasLibreOffice = Dependencies.soffice() != nil
+        // Re-checked on every appear and whenever the app comes back to the
+        // front: installing LaTeX/LibreOffice while the app keeps running (it
+        // can live on in the menu bar) must not leave a stale "not found".
+        .onAppear(perform: refreshDependencies)
+        .onReceive(NotificationCenter.default.publisher(
+            for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshDependencies()
+        }
+    }
+
+    /// Probes the disk (and Launch Services) off the main thread, then
+    /// publishes the result back on it.
+    private func refreshDependencies() {
+        DispatchQueue.global(qos: .utility).async {
+            let engine = Dependencies.latexEngine()?.name
+            let soffice = Dependencies.soffice()
+            DispatchQueue.main.async {
+                latexEngine = engine
+                sofficePath = soffice
+            }
         }
     }
 
@@ -115,9 +129,10 @@ struct WelcomeView: View {
             statusRow(ok: latexEngine != nil,
                       okText: "LaTeX ready — \(latexEngine ?? "")",
                       missingText: "LaTeX not found — install MacTeX to compile .tex")
-            statusRow(ok: hasLibreOffice,
+            statusRow(ok: sofficePath != nil,
                       okText: "LibreOffice ready — .pptx supported",
                       missingText: "LibreOffice not found — needed to open .pptx")
+                .help(sofficePath ?? "Looked in /Applications, ~/Applications, Launch Services and Homebrew")
         }
         .font(.caption)
         .foregroundStyle(.secondary)

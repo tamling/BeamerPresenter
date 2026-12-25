@@ -86,5 +86,8 @@ CONTROL
 OUT="target/release/bundle/deb"
 mkdir -p "$OUT"
 DEB="$OUT/BeamerPresenter_${VERSION}_${ARCH}.deb"
+# mktemp -d makes the stage 0700, and dpkg-deb records that as the mode of the
+# package root ("./"), which dpkg lint tools flag; packages ship it as 0755.
+chmod 755 "$STAGE"
 dpkg-deb --build --root-owner-group "$STAGE" "$DEB"
 echo; echo "Package:"; ls -1 "$DEB"

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-show-audience"
+description = "Enables the show_audience command without any pre-configured scope."
+commands.allow = ["show_audience"]
+
+[[permission]]
+identifier = "deny-show-audience"
+description = "Denies the show_audience command without any pre-configured scope."
+commands.deny = ["show_audience"]

@@ -65,7 +65,10 @@ fn allow_deck(app: tauri::AppHandle, path: String) -> bool {
 /// Text of a file (for .tex / .nav parsing in the frontend); None if unreadable
 /// or not one of those two note sources — the only ones the frontend asks for,
 /// so the command is not a read of anything else on the machine.
-#[tauri::command]
+///
+/// Async, so a slow disk does not stall the event loop; and only a regular
+/// file is opened — opening a FIFO named `talk.tex` would block for ever.
+#[tauri::command(async)]
 fn read_text(path: String) -> Option<String> {
     let path = Path::new(&path);
     if !path.extension().is_some_and(|e| {
@@ -73,32 +76,10 @@ fn read_text(path: String) -> Option<String> {
     }) {
         return None;
     }
+    if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
     read_text_lossy(path)
-}
-
-/// The .tex files worth trying for `\note{}` extraction: same base name first,
-/// then the rest of the PDF's folder alphabetically (mirrors the macOS app).
-#[tauri::command]
-fn tex_candidates(pdf_path: String) -> Vec<String> {
-    let pdf = PathBuf::from(&pdf_path);
-    let same = pdf.with_extension("tex");
-    let mut others: Vec<PathBuf> = pdf
-        .parent()
-        .and_then(|dir| fs::read_dir(dir).ok())
-        .map(|it| {
-            it.filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| {
-                    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex")) && *p != same
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    others.sort();
-    std::iter::once(same)
-        .chain(others)
-        .filter(|p| p.is_file())
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect()
 }
 
 #[derive(serde::Serialize)]
@@ -108,92 +89,331 @@ pub struct CompileResult {
     pub log: String,
 }
 
-/// How long LaTeX may run before it is killed — a heavy Beamer deck can take
-/// minutes, but a non-terminating one would otherwise hang the open for ever.
+/// How long one LaTeX or BibTeX run may take before it is killed — a heavy
+/// Beamer deck can take minutes, but a non-terminating one would otherwise hang
+/// the open for ever.
 const LATEX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// Compiles a .tex next to itself using the first LaTeX tool found
-/// (latexmk → pdflatex → xelatex → lualatex). Returns the sibling PDF path.
+/// The engines tried, in order. latexmk is deliberately not among them: it
+/// parses the .aux the document writes and hands names from it to Perl's
+/// two-argument `open` and to a shell, so a deck could run commands through it
+/// whatever flags it was given.
+const LATEX_ENGINES: [&str; 3] = ["pdflatex", "xelatex", "lualatex"];
+
+/// What a failed compile adds below the log: the app now runs the engine (and
+/// BibTeX) directly, so anything else a deck's build needs is out of reach.
+const COMPILE_HINT: &str = "\n\nBeamerPresenter compiles in a private copy of the folder with pdflatex \
+(and BibTeX when needed) only. Decks that need biber, makeindex, latexmk rules or files outside \
+their own folder must be built outside the app — compile it in a terminal and open the PDF instead.";
+
+/// Limits for the private copy of a deck's folder: a talk is a .tex and a few
+/// figures, not a home directory.
+const COPY_MAX_DEPTH: usize = 8;
+const COPY_MAX_ENTRIES: usize = 5000;
+const COPY_MAX_BYTES: u64 = 200 * 1024 * 1024;
+
+/// Build products left in the deck's folder by an earlier (possibly hostile)
+/// run. Never copied: the engine reads its .aux back at `\begin{document}`, so
+/// a planted one would be executed as TeX before the deck's own code even runs.
+const BUILD_PRODUCTS: [&str; 10] =
+    ["aux", "toc", "nav", "snm", "out", "bbl", "blg", "log", "fls", "fdb_latexmk"];
+
+/// Compiles a .tex and puts `<name>.pdf` next to it. Returns that PDF's path.
+///
+/// The frontend asks the user first (compiling runs code from the document);
+/// this side then keeps what that code can reach small. The folder is copied to
+/// a private temp dir without links, special files or stale build products,
+/// the engine runs there directly with shell escape off and kpathsea's paranoid
+/// file limits, and only the finished PDF is copied back.
 #[tauri::command(async)]
 fn compile_tex(tex_path: String) -> CompileResult {
+    let fail = |log: String| CompileResult { ok: false, pdf_path: None, log };
     let tex = PathBuf::from(&tex_path);
-    let dir = tex.parent().unwrap_or(Path::new("."));
-    // The deck's own folder is the working directory, so the tools must not
-    // take instructions from it: -norc keeps latexmk from running a latexmkrc
-    // shipped beside the .tex as Perl, -no-shell-escape disarms \write18.
-    let engines: [(&str, &[&str]); 4] = [
-        ("latexmk", &["-norc", "-pdf", "-interaction=nonstopmode", "-halt-on-error"]),
-        ("pdflatex", &["-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error"]),
-        ("xelatex", &["-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error"]),
-        ("lualatex", &["-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error"]),
-    ];
-    let Some((engine, args, exe)) = engines
-        .iter()
-        .find_map(|(name, args)| which(name).map(|exe| (*name, *args, exe)))
-    else {
-        return CompileResult {
-            ok: false,
-            pdf_path: None,
-            log: "No LaTeX found — install TeX Live (e.g. texlive-latex-extra) to compile .tex files.".into(),
-        };
+    let (Some(dir), Some(stem)) = (tex.parent(), tex.file_stem().and_then(|s| s.to_str())) else {
+        return fail("Not a .tex file.".into());
     };
+    if !tex.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex")) {
+        return fail("Not a .tex file.".into());
+    }
+    // The copy skips links, so a linked .tex would silently go missing there.
+    match fs::symlink_metadata(&tex) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return fail(format!("{} is a link or not a regular file — open the file it points to instead.", tex.display())),
+        Err(e) => return fail(format!("{}: {e}", tex.display())),
+    }
+    let Some((engine, exe)) = latex_binary() else {
+        return fail("No LaTeX found — install TeX Live (e.g. texlive-latex-extra) to compile .tex files.".into());
+    };
+    let bibtex = which("bibtex");
+    let work = match PrivateDir::new("tex") {
+        Ok(w) => w,
+        Err(e) => return fail(format!("Could not create a private build folder: {e}")),
+    };
+    let pdf_name = format!("{stem}.pdf");
+    if let Err(e) = copy_deck(dir, work.path(), &pdf_name) {
+        return fail(e);
+    }
+    if let Err(log) = run_latex(engine, &exe, bibtex.as_deref(), work.path(), stem) {
+        return fail(log + COMPILE_HINT);
+    }
+    let built = work.path().join(&pdf_name);
+    if !fs::symlink_metadata(&built).is_ok_and(|m| m.is_file()) {
+        return fail(format!("{engine} finished without producing {pdf_name}.{COMPILE_HINT}"));
+    }
+    let dest = dir.join(&pdf_name);
+    match place_file(&built, &dest) {
+        Ok(()) => CompileResult { ok: true, pdf_path: Some(dest.to_string_lossy().into_owned()), log: String::new() },
+        Err(e) => fail(e),
+    }
+    // `work` is dropped here, removing the copy and everything the run wrote.
+}
 
-    // pdflatex & friends need two passes for stable refs; latexmk loops itself.
-    let passes = if engine == "latexmk" { 1 } else { 2 };
-    let mut log = String::new();
-    for _ in 0..passes {
-        let mut cmd = Command::new(&exe);
-        cmd.args(args);
-        // -no-shell-escape cannot reach the engine latexmk spawns itself, so the
-        // limits go in the environment, where kpathsea picks them up for the whole
-        // tree: shell escape held at TeX Live's restricted default even where
-        // texmf.cnf opened it, no reading dot files, no writing outside the folder.
-        cmd.env("shell_escape", "p")
-            .env("openin_any", "r")
-            .env("openout_any", "p");
-        // -norc dropped the user's own latexmk config along with the deck's; put
-        // just theirs back, by explicit path.
-        if engine == "latexmk" {
-            for rc in user_latexmk_rc() {
-                cmd.arg("-r").arg(rc);
+/// Which LaTeX engine is installed, and the executable it resolves to.
+fn latex_binary() -> Option<(&'static str, PathBuf)> {
+    LATEX_ENGINES.into_iter().find_map(|name| which(name).map(|exe| (name, exe)))
+}
+
+/// Command line for one engine pass. `./` keeps a file name starting with `-`
+/// from being read as an option.
+fn latex_args(stem: &str) -> Vec<String> {
+    vec![
+        "-no-shell-escape".into(),
+        "-interaction=nonstopmode".into(),
+        "-halt-on-error".into(),
+        format!("./{stem}.tex"),
+    ]
+}
+
+/// kpathsea limits for every tool of a compile: no shell escape at all, and
+/// reads and writes only by relative name below the working directory — no
+/// dot files, no `..`, no absolute paths (TeX's own trees are still found by
+/// search). The copy holds no links, so "below the working directory" really
+/// is the copy.
+const LATEX_ENV: [(&str, &str); 3] = [("shell_escape", "f"), ("openin_any", "p"), ("openout_any", "p")];
+
+fn latex_command(exe: &Path, cwd: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.envs(LATEX_ENV).current_dir(cwd);
+    cmd
+}
+
+/// Engine twice; if the document asked for a bibliography, BibTeX and then the
+/// engine twice more. `Err` carries the log tail to show.
+fn run_latex(engine: &str, exe: &Path, bibtex: Option<&Path>, cwd: &Path, stem: &str) -> Result<(), String> {
+    let pass = || {
+        let mut cmd = latex_command(exe, cwd);
+        cmd.args(latex_args(stem));
+        run_step(engine, cmd, |s| s.success())
+    };
+    pass()?;
+    pass()?;
+    if !aux_wants_bibtex(&cwd.join(format!("{stem}.aux"))) {
+        return Ok(());
+    }
+    let Some(bibtex) = bibtex else {
+        return Err("This document has a bibliography, but bibtex is not installed.".into());
+    };
+    let mut cmd = latex_command(bibtex, cwd);
+    cmd.arg(format!("./{stem}"));
+    // 1 means warnings only (an unused entry, a missing field): not a failure.
+    run_step("bibtex", cmd, |s| matches!(s.code(), Some(0 | 1)))?;
+    pass()?;
+    pass()
+}
+
+/// Runs one tool to completion, mapping a failure or timeout to the log tail.
+fn run_step(name: &str, cmd: Command, ok: impl Fn(&std::process::ExitStatus) -> bool) -> Result<(), String> {
+    match run_with_timeout(cmd, LATEX_TIMEOUT) {
+        Ok(Some(out)) if ok(&out.status) => Ok(()),
+        Ok(Some(out)) => {
+            let log = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+            Err(tail(&log, 40))
+        }
+        Ok(None) => Err(format!("{name} ran for more than {} s and was stopped.", LATEX_TIMEOUT.as_secs())),
+        Err(e) => Err(format!("{name}: {e}")),
+    }
+}
+
+/// Whether the engine's .aux names bibliography databases (`\bibdata`), i.e.
+/// the document wants BibTeX.
+fn aux_wants_bibtex(aux: &Path) -> bool {
+    read_text_lossy(aux).is_some_and(|s| s.contains("\\bibdata"))
+}
+
+/// A fresh directory only this user can enter, removed with everything in it
+/// when dropped.
+struct PrivateDir(PathBuf);
+
+impl PrivateDir {
+    fn new(kind: &str) -> std::io::Result<Self> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        for _ in 0..16 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            let name = format!(
+                "beamerpresenter-{kind}-{}-{}-{nanos:08x}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+            let path = base.join(name);
+            // mkdir fails on anything already there — a planted directory or a
+            // link included — so a successful create is a directory we made.
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+            let dir = PrivateDir(path);
+            let meta = fs::symlink_metadata(&dir.0)?;
+            if !meta.is_dir() || meta.uid() != current_uid() || meta.permissions().mode() & 0o077 != 0 {
+                return Err(std::io::Error::other("temp folder is not private"));
+            }
+            return Ok(dir);
+        }
+        Err(std::io::Error::other("no unused temp folder name"))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The user this process runs as (`/proc/self` belongs to it).
+fn current_uid() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(u32::MAX)
+}
+
+/// Copies a deck's folder into `dst` for compiling: regular files and
+/// directories only, never following a link, within the COPY_* limits. Leaves
+/// out dot files (kpathsea would refuse to read them anyway), the build
+/// products in BUILD_PRODUCTS and, at the top, the output PDF itself.
+fn copy_deck(src: &Path, dst: &Path, output_pdf: &str) -> Result<(), String> {
+    let mut budget = CopyBudget { entries: 0, bytes: 0 };
+    copy_level(src, dst, 0, Some(output_pdf), &mut budget)
+}
+
+struct CopyBudget {
+    entries: usize,
+    bytes: u64,
+}
+
+fn copy_level(src: &Path, dst: &Path, depth: usize, skip: Option<&str>, budget: &mut CopyBudget) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let too_big = || {
+        format!(
+            "The folder of this deck is too large to compile in the app (more than {COPY_MAX_ENTRIES} \
+             entries, {} MB or {COPY_MAX_DEPTH} levels of subfolders). Compile it in a terminal and \
+             open the PDF instead.",
+            COPY_MAX_BYTES / (1024 * 1024)
+        )
+    };
+    let entries = fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", src.display()))?;
+        budget.entries += 1;
+        if budget.entries > COPY_MAX_ENTRIES {
+            return Err(too_big());
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if name_str.starts_with('.') || Some(name_str) == skip || is_build_product(name_str) {
+            continue;
+        }
+        let from = entry.path();
+        // lstat: a link is reported as a link, never as what it points to.
+        let Ok(meta) = fs::symlink_metadata(&from) else { continue };
+        let to = dst.join(&name);
+        if meta.is_dir() {
+            if depth + 1 > COPY_MAX_DEPTH {
+                return Err(too_big());
+            }
+            fs::create_dir(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+            copy_level(&from, &to, depth + 1, None, budget)?;
+        } else if meta.is_file() {
+            if budget.bytes + meta.len() > COPY_MAX_BYTES {
+                return Err(too_big());
+            }
+            let mut input = fs::File::open(&from).map_err(|e| format!("{}: {e}", from.display()))?;
+            // Swapped for a link (or anything else) since the lstat: skip it.
+            let opened = input.metadata().map_err(|e| format!("{}: {e}", from.display()))?;
+            if !opened.is_file() || opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+                continue;
+            }
+            let mut output = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&to)
+                .map_err(|e| format!("{}: {e}", to.display()))?;
+            let left = COPY_MAX_BYTES - budget.bytes;
+            let copied = std::io::copy(&mut std::io::Read::take(&mut input, left + 1), &mut output)
+                .map_err(|e| format!("{}: {e}", from.display()))?;
+            budget.bytes += copied;
+            if budget.bytes > COPY_MAX_BYTES {
+                return Err(too_big());
             }
         }
-        cmd.arg(&tex).current_dir(dir);
-        match run_with_timeout(cmd, LATEX_TIMEOUT) {
-            Ok(Some(out)) => {
-                log = String::from_utf8_lossy(&out.stdout).into_owned()
-                    + &String::from_utf8_lossy(&out.stderr);
-                if !out.status.success() {
-                    let note = if engine == "latexmk" { local_rc_note(dir) } else { String::new() };
-                    return CompileResult {
-                        ok: false,
-                        pdf_path: None,
-                        log: tail(&log, 40) + &note,
-                    };
-                }
-            }
-            Ok(None) => {
-                return CompileResult {
-                    ok: false,
-                    pdf_path: None,
-                    log: format!(
-                        "{engine} ran for more than {} s and was stopped.",
-                        LATEX_TIMEOUT.as_secs()
-                    ),
-                };
-            }
-            Err(e) => {
-                return CompileResult { ok: false, pdf_path: None, log: e.to_string() };
-            }
+        // Links, FIFOs, sockets and devices are left behind.
+    }
+    Ok(())
+}
+
+fn is_build_product(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| BUILD_PRODUCTS.iter().any(|p| e.eq_ignore_ascii_case(p)))
+}
+
+/// Puts a finished PDF at `dest`, replacing an older one atomically: written to
+/// a fresh temp file in the destination folder, then renamed over it. Refuses
+/// when `dest` is a link or anything but a regular file — the deck's folder is
+/// not trusted to say where the output goes.
+fn place_file(built: &Path, dest: &Path) -> Result<(), String> {
+    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("output.pdf");
+    match fs::symlink_metadata(dest) {
+        Ok(m) if !m.is_file() => {
+            return Err(format!(
+                "Not writing {}: it is a link or not a regular file. Remove it and try again.",
+                dest.display()
+            ));
         }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", dest.display())),
     }
-    let pdf = tex.with_extension("pdf");
-    if pdf.is_file() {
-        CompileResult { ok: true, pdf_path: Some(pdf.to_string_lossy().into_owned()), log: String::new() }
-    } else {
-        let note = if engine == "latexmk" { local_rc_note(dir) } else { String::new() };
-        CompileResult { ok: false, pdf_path: None, log: tail(&log, 40) + &note }
+    let dir = dest.parent().unwrap_or(Path::new("."));
+    let mut input = fs::File::open(built).map_err(|e| format!("{}: {e}", built.display()))?;
+    for attempt in 0..16u32 {
+        let temp = dir.join(format!(".{name}.{}-{attempt}.part", std::process::id()));
+        // create_new is O_EXCL: it fails on an existing name, a link included.
+        let mut output = match fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        };
+        let written = std::io::copy(&mut input, &mut output)
+            .and_then(|_| output.sync_all())
+            // rename replaces the name itself, never a file a link points to.
+            .and_then(|_| fs::rename(&temp, dest));
+        if let Err(e) = written {
+            let _ = fs::remove_file(&temp);
+            return Err(format!("{}: {e}", dest.display()));
+        }
+        return Ok(());
     }
+    Err(format!("{}: no unused temporary name", dir.display()))
 }
 
 /// How long LibreOffice may run before it is killed (a cold headless start is
@@ -201,64 +421,107 @@ fn compile_tex(tex_path: String) -> CompileResult {
 const OFFICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Converts a PowerPoint/ODP to a sibling PDF via headless LibreOffice.
+///
+/// LibreOffice writes into a private temp dir, and only the PDF is moved next
+/// to the source (refusing a link there), as for compile_tex.
 #[tauri::command(async)]
 fn convert_office(path: String) -> CompileResult {
+    let fail = |log: String| CompileResult { ok: false, pdf_path: None, log };
     let source = PathBuf::from(&path);
-    let dir = source.parent().unwrap_or(Path::new("."));
+    let (Some(dir), Some(stem)) = (source.parent(), source.file_stem().and_then(|s| s.to_str())) else {
+        return fail("Not a presentation file.".into());
+    };
     let Some((_, soffice)) = office_binary() else {
-        return CompileResult {
-            ok: false,
-            pdf_path: None,
-            log: "LibreOffice not found — install it (e.g. libreoffice-impress) to open .pptx.".into(),
-        };
+        return fail("LibreOffice not found — install it (e.g. libreoffice-impress) to open .pptx.".into());
+    };
+    let out_dir = match PrivateDir::new("office") {
+        Ok(d) => d,
+        Err(e) => return fail(format!("Could not create a private output folder: {e}")),
+    };
+    // Own profile: with the user's default one a headless run hands off to an
+    // already-open LibreOffice, exits 0 and writes no PDF. A throwaway one when
+    // the cached profile cannot be trusted; it is removed with `_scratch`.
+    let mut _scratch = None;
+    let profile = match soffice_profile() {
+        Some(p) => p,
+        None => match PrivateDir::new("soffice") {
+            Ok(d) => _scratch.insert(d).path().to_path_buf(),
+            Err(e) => return fail(format!("Could not create a LibreOffice profile folder: {e}")),
+        },
     };
     let mut cmd = Command::new(&soffice);
-    // Own profile: with the user's default one a headless run hands off to an
-    // already-open LibreOffice, exits 0 and writes no PDF.
-    cmd.arg(format!("-env:UserInstallation=file://{}", soffice_profile().display()))
+    cmd.arg(format!("-env:UserInstallation={}", file_url(&profile)))
         .args(["--headless", "--convert-to", "pdf", "--outdir"])
-        .arg(dir)
+        .arg(out_dir.path())
         .arg(&source);
     match run_with_timeout(cmd, OFFICE_TIMEOUT) {
         Ok(Some(out)) => {
-            let pdf = source.with_extension("pdf");
-            if out.status.success() && pdf.is_file() {
-                CompileResult { ok: true, pdf_path: Some(pdf.to_string_lossy().into_owned()), log: String::new() }
-            } else {
-                let log = String::from_utf8_lossy(&out.stdout).into_owned()
-                    + &String::from_utf8_lossy(&out.stderr);
-                let log = tail(&log, 40);
-                // soffice often fails silently — say something rather than
-                // handing the frontend an empty explanation.
-                let log = if log.trim().is_empty() {
-                    "LibreOffice produced no PDF from this file.".into()
-                } else {
-                    log
+            let pdf_name = format!("{stem}.pdf");
+            let built = out_dir.path().join(&pdf_name);
+            if out.status.success() && fs::symlink_metadata(&built).is_ok_and(|m| m.is_file()) {
+                let dest = dir.join(&pdf_name);
+                return match place_file(&built, &dest) {
+                    Ok(()) => CompileResult { ok: true, pdf_path: Some(dest.to_string_lossy().into_owned()), log: String::new() },
+                    Err(e) => fail(e),
                 };
-                CompileResult { ok: false, pdf_path: None, log }
             }
+            let log = String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr);
+            let log = tail(&log, 40);
+            // soffice often fails silently — say something rather than
+            // handing the frontend an empty explanation.
+            fail(if log.trim().is_empty() { "LibreOffice produced no PDF from this file.".into() } else { log })
         }
-        Ok(None) => CompileResult {
-            ok: false,
-            pdf_path: None,
-            log: format!(
-                "LibreOffice ran for more than {} s and was stopped.",
-                OFFICE_TIMEOUT.as_secs()
-            ),
-        },
-        Err(e) => CompileResult { ok: false, pdf_path: None, log: e.to_string() },
+        Ok(None) => fail(format!(
+            "LibreOffice ran for more than {} s and was stopped.",
+            OFFICE_TIMEOUT.as_secs()
+        )),
+        Err(e) => fail(e.to_string()),
     }
 }
 
-/// Where the headless conversions keep their LibreOffice profile — per user,
-/// since /tmp is shared.
-fn soffice_profile() -> PathBuf {
-    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-        return PathBuf::from(runtime).join("beamerpresenter-soffice");
+/// The LibreOffice profile the headless conversions reuse (a cold profile makes
+/// every start slower): `$XDG_CACHE_HOME/beamerpresenter/soffice-profile`, or
+/// under `~/.cache`. Never in shared /tmp, where another user could plant a
+/// profile with macros in it first. None when the folder (or the one holding
+/// it) is not a real directory owned by this user and closed to others'
+/// writes; the caller then uses a throwaway one.
+fn soffice_profile() -> Option<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()).map(|h| h.join(".cache"))
+        })?;
+    let app = cache.join("beamerpresenter");
+    let profile = app.join("soffice-profile");
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(&profile).ok()?;
+    (is_private_dir(&app) && is_private_dir(&profile)).then_some(profile)
+}
+
+/// A directory (not a link to one) owned by this user that nobody else can
+/// write to.
+fn is_private_dir(path: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    fs::symlink_metadata(path).is_ok_and(|m| {
+        m.is_dir() && m.uid() == current_uid() && m.permissions().mode() & 0o022 == 0
+    })
+}
+
+/// `file://` URL for an absolute path, percent-encoding everything but
+/// unreserved characters and `/` (a space in $HOME would otherwise end it).
+fn file_url(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut url = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            url.push(b as char);
+        } else {
+            url.push_str(&format!("%{b:02X}"));
+        }
     }
-    use std::os::unix::fs::MetadataExt;
-    let uid = fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0);
-    std::env::temp_dir().join(format!("beamerpresenter-soffice-{uid}"))
+    url
 }
 
 /// Which LibreOffice binary (if any) is installed — shown on the home screen.
@@ -277,10 +540,7 @@ fn office_binary() -> Option<(&'static str, PathBuf)> {
 /// Which LaTeX engine (if any) is installed — shown on the home screen.
 #[tauri::command]
 fn latex_engine() -> Option<String> {
-    ["latexmk", "pdflatex", "xelatex", "lualatex"]
-        .iter()
-        .find(|name| which(name).is_some())
-        .map(|s| s.to_string())
+    latex_binary().map(|(name, _)| name.to_string())
 }
 
 /// The absolute path of `name` in PATH. Only executable files count, and empty
@@ -293,40 +553,6 @@ fn which(name: &str) -> Option<PathBuf> {
             .map(|dir| dir.join(name))
             .find(|p| is_executable(p))
     })
-}
-
-/// The user's own latexmk config files, if they have any. `-norc` drops every rc
-/// file including theirs, so these go back explicitly — unlike one sitting beside
-/// an untrusted deck, which stays dropped.
-fn user_latexmk_rc() -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|h| h.join(".config")));
-    [
-        config.map(|c| c.join("latexmk/latexmkrc")),
-        home.map(|h| h.join(".latexmkrc")),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|p| p.is_file())
-    .collect()
-}
-
-/// A line for a failed latexmk log when the deck brought its own rc file, which is
-/// deliberately not run. Empty when there is none.
-fn local_rc_note(dir: &Path) -> String {
-    let found = ["latexmkrc", ".latexmkrc"]
-        .into_iter()
-        .find(|name| dir.join(name).is_file());
-    match found {
-        Some(name) => format!(
-            "\n\nNote: this folder contains a {name}, which BeamerPresenter does not run — \
-             latexmk rc files are Perl, and a deck's folder is not a safe place to take code \
-             from. If you trust it, compile the deck once in a terminal and open the PDF instead."
-        ),
-        None => String::new(),
-    }
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -411,10 +637,14 @@ fn tail(s: &str, lines: usize) -> String {
 // (ppt/notesSlides/notesSlideN.xml), and the note text lives in that page's
 // body-placeholder shape. Mirrors Sources/BeamerPresenter/PptxNotes.swift.
 
-/// Caps for an untrusted .pptx: one part, and all of its notes together. Real
-/// decks are orders of magnitude smaller; a deflate bomb is not.
+/// Caps for an untrusted .pptx: one part, all the XML parsed for notes, the
+/// notes handed back, and the slide count. Real decks are orders of magnitude
+/// smaller; a deflate bomb, or a slide list naming one slide a million times,
+/// is not.
 const MAX_ZIP_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_PARSED_BYTES: usize = 128 * 1024 * 1024;
 const MAX_NOTES_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SLIDES: usize = 10_000;
 
 /// Speaker notes per slide (in presentation order, "" where a slide has none)
 /// for the .pptx with the same base name as the given PDF.
@@ -432,8 +662,14 @@ fn pptx_notes(pdf_path: String) -> Vec<String> {
     let slide_files: Vec<String> = slide_re
         .captures_iter(&presentation)
         .filter_map(|c| rel_targets.get(&c[1]).cloned()) // e.g. "slides/slide1.xml"
+        .take(MAX_SLIDES)
         .collect();
 
+    // Each slide part is read and parsed once, however often the list names
+    // it; every byte parsed counts against MAX_PARSED_BYTES and every byte
+    // returned (repeats included) against MAX_NOTES_BYTES.
+    let mut parsed = presentation.len() + pres_rels.len();
+    let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut used = 0usize;
     slide_files
         .iter()
@@ -441,21 +677,44 @@ fn pptx_notes(pdf_path: String) -> Vec<String> {
             if used >= MAX_NOTES_BYTES {
                 return String::new();
             }
-            let name = slide_file.rsplit('/').next().unwrap_or(slide_file);
-            let Some(slide_rels) = zip_text(&mut archive, &format!("ppt/slides/_rels/{name}.rels"))
-            else { return String::new() };
-            let Some(notes_target) = relationships(&slide_rels)
-                .into_values()
-                .find(|t| t.contains("notesSlide"))
-            else { return String::new() };
-            let notes_name = notes_target.rsplit('/').next().unwrap_or(&notes_target).to_string();
-            let notes = zip_text(&mut archive, &format!("ppt/notesSlides/{notes_name}"))
-                .map(|xml| notes_text(&xml))
-                .unwrap_or_default();
+            let name = slide_file.rsplit('/').next().unwrap_or(slide_file).to_string();
+            let notes = match seen.get(&name) {
+                Some(notes) => notes.clone(),
+                None => {
+                    let notes = if parsed < MAX_PARSED_BYTES {
+                        slide_notes(&mut archive, &name, &mut parsed)
+                    } else {
+                        String::new()
+                    };
+                    seen.insert(name, notes.clone());
+                    notes
+                }
+            };
             used += notes.len();
             notes
         })
         .collect()
+}
+
+/// The notes of one slide part (by file name, e.g. "slide1.xml"), adding the
+/// XML read to `parsed`.
+fn slide_notes(archive: &mut zip::ZipArchive<fs::File>, name: &str, parsed: &mut usize) -> String {
+    let Some(slide_rels) = zip_text(archive, &format!("ppt/slides/_rels/{name}.rels")) else {
+        return String::new();
+    };
+    *parsed += slide_rels.len();
+    let Some(notes_target) = relationships(&slide_rels)
+        .into_values()
+        .find(|t| t.contains("notesSlide"))
+    else {
+        return String::new();
+    };
+    let notes_name = notes_target.rsplit('/').next().unwrap_or(&notes_target).to_string();
+    let Some(xml) = zip_text(archive, &format!("ppt/notesSlides/{notes_name}")) else {
+        return String::new();
+    };
+    *parsed += xml.len();
+    notes_text(&xml)
 }
 
 fn zip_text(archive: &mut zip::ZipArchive<fs::File>, name: &str) -> Option<String> {
@@ -617,6 +876,304 @@ mod tests {
         assert_eq!(notes[0], "Greet the audience & smile\nSecond line");
         assert_eq!(notes[1], "");
     }
+
+    /// The same slide listed many times is parsed once and the list is capped.
+    #[test]
+    fn pptx_notes_caps_repeated_slides() {
+        let dir = PrivateDir::new("test-pptx").unwrap();
+        let file = fs::File::create(dir.path().join("deck.pptx")).unwrap();
+        let mut z = zip::ZipWriter::new(file);
+        let o = zip::write::SimpleFileOptions::default();
+        z.start_file("ppt/presentation.xml", o).unwrap();
+        z.write_all(r#"<p:sldId id="256" r:id="rIdA"/>"#.repeat(MAX_SLIDES + 50).as_bytes()).unwrap();
+        z.start_file("ppt/_rels/presentation.xml.rels", o).unwrap();
+        z.write_all(br#"<Relationship Id="rIdA" Target="slides/slide1.xml"/>"#).unwrap();
+        z.start_file("ppt/slides/_rels/slide1.xml.rels", o).unwrap();
+        z.write_all(br#"<Relationship Id="rId9" Target="../notesSlides/notesSlide1.xml"/>"#).unwrap();
+        z.start_file("ppt/notesSlides/notesSlide1.xml", o).unwrap();
+        z.write_all(br#"<p:sp><p:ph type="body"/><a:p><a:r><a:t>Hi</a:t></a:r></a:p></p:sp>"#).unwrap();
+        z.finish().unwrap();
+        let notes = pptx_notes(dir.path().join("deck.pdf").to_string_lossy().into_owned());
+        assert_eq!(notes.len(), MAX_SLIDES);
+        assert!(notes.iter().all(|n| n == "Hi"));
+    }
+
+    // ---- LaTeX pipeline ------------------------------------------------------
+
+    #[test]
+    fn engine_command_line_is_hardened() {
+        assert!(!LATEX_ENGINES.contains(&"latexmk"));
+        assert_eq!(
+            latex_args("talk"),
+            ["-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error", "./talk.tex"]
+        );
+        // A name that looks like an option stays a file name.
+        assert_eq!(latex_args("-shell-escape").last().unwrap(), "./-shell-escape.tex");
+        let cmd = latex_command(Path::new("/bin/true"), Path::new("/tmp"));
+        let envs: Vec<(String, String)> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into(), v.unwrap().to_string_lossy().into()))
+            .collect();
+        for pair in [("shell_escape", "f"), ("openin_any", "p"), ("openout_any", "p")] {
+            assert!(envs.contains(&(pair.0.into(), pair.1.into())), "{pair:?} missing");
+        }
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("/tmp")));
+    }
+
+    #[test]
+    fn private_dir_is_0700_and_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = {
+            let dir = PrivateDir::new("test").unwrap();
+            let mode = fs::symlink_metadata(dir.path()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            fs::write(dir.path().join("x"), "x").unwrap();
+            dir.path().to_path_buf()
+        };
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn bibdata_detection() {
+        let dir = PrivateDir::new("test-aux").unwrap();
+        let aux = dir.path().join("talk.aux");
+        fs::write(&aux, "\\relax\n\\citation{knuth}\n\\bibstyle{plain}\n\\bibdata{refs}\n").unwrap();
+        assert!(aux_wants_bibtex(&aux));
+        fs::write(&aux, "\\relax\n\\@writefile{nav}{}\n").unwrap();
+        assert!(!aux_wants_bibtex(&aux));
+        assert!(!aux_wants_bibtex(&dir.path().join("missing.aux")));
+    }
+
+    #[test]
+    fn deck_copy_keeps_only_files_and_folders() {
+        use std::os::unix::fs::symlink;
+        let src = PrivateDir::new("test-src").unwrap();
+        let dst = PrivateDir::new("test-dst").unwrap();
+        let s = src.path();
+        fs::write(s.join("talk.tex"), "tex").unwrap();
+        fs::write(s.join("talk.pdf"), "old output").unwrap();
+        fs::write(s.join("talk.aux"), "stale").unwrap();
+        fs::write(s.join("talk.fdb_latexmk"), "stale").unwrap();
+        fs::write(s.join(".latexmkrc"), "system('x')").unwrap();
+        fs::write(s.join("refs.bib"), "bib").unwrap();
+        fs::create_dir(s.join("figures")).unwrap();
+        fs::write(s.join("figures/plot.pdf"), "figure").unwrap();
+        fs::write(s.join("figures/chapter.aux"), "stale").unwrap();
+        symlink("/etc", s.join("etc-link")).unwrap();
+        symlink("talk.tex", s.join("alias.tex")).unwrap();
+        let fifo = std::process::Command::new("mkfifo").arg(s.join("pipe.tex")).status();
+        copy_deck(s, dst.path(), "talk.pdf").unwrap();
+        let mut got: Vec<String> = Vec::new();
+        for e in fs::read_dir(dst.path()).unwrap() {
+            let e = e.unwrap();
+            got.push(e.file_name().to_string_lossy().into());
+            assert!(!e.file_type().unwrap().is_symlink());
+        }
+        got.sort();
+        assert_eq!(got, ["figures", "refs.bib", "talk.tex"]);
+        assert_eq!(fs::read_to_string(dst.path().join("figures/plot.pdf")).unwrap(), "figure");
+        assert!(!dst.path().join("figures/chapter.aux").exists());
+        assert!(fifo.is_ok_and(|s| s.success()), "mkfifo for the test failed");
+    }
+
+    #[test]
+    fn deck_copy_limits() {
+        // Depth: nine nested folders is one too many.
+        let src = PrivateDir::new("test-deep").unwrap();
+        let mut p = src.path().to_path_buf();
+        for i in 0..=COPY_MAX_DEPTH {
+            p = p.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&p).unwrap();
+        let dst = PrivateDir::new("test-dst").unwrap();
+        assert!(copy_deck(src.path(), dst.path(), "x.pdf").unwrap_err().contains("too large"));
+        // Exactly the limit is fine.
+        let src = PrivateDir::new("test-deep-ok").unwrap();
+        let mut p = src.path().to_path_buf();
+        for i in 0..COPY_MAX_DEPTH {
+            p = p.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&p).unwrap();
+        let dst = PrivateDir::new("test-dst").unwrap();
+        copy_deck(src.path(), dst.path(), "x.pdf").unwrap();
+
+        // Size: checked before copying, so a sparse file costs nothing.
+        let src = PrivateDir::new("test-big").unwrap();
+        fs::File::create(src.path().join("huge.bin")).unwrap().set_len(COPY_MAX_BYTES + 1).unwrap();
+        let dst = PrivateDir::new("test-dst").unwrap();
+        assert!(copy_deck(src.path(), dst.path(), "x.pdf").is_err());
+
+        // Entries.
+        let src = PrivateDir::new("test-many").unwrap();
+        for i in 0..=COPY_MAX_ENTRIES {
+            fs::File::create(src.path().join(format!("f{i}"))).unwrap();
+        }
+        let dst = PrivateDir::new("test-dst").unwrap();
+        assert!(copy_deck(src.path(), dst.path(), "x.pdf").is_err());
+    }
+
+    #[test]
+    fn output_never_follows_a_link() {
+        use std::os::unix::fs::symlink;
+        let dir = PrivateDir::new("test-place").unwrap();
+        let built = dir.path().join("built.pdf");
+        fs::write(&built, "new pdf").unwrap();
+        let victim = dir.path().join("victim");
+        fs::write(&victim, "keep me").unwrap();
+        let dest = dir.path().join("talk.pdf");
+        symlink(&victim, &dest).unwrap();
+        assert!(place_file(&built, &dest).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+        // A directory there is refused too.
+        fs::remove_file(&dest).unwrap();
+        fs::create_dir(&dest).unwrap();
+        assert!(place_file(&built, &dest).is_err());
+        fs::remove_dir(&dest).unwrap();
+        // Absent, then an older regular file: written / replaced, no temp left.
+        place_file(&built, &dest).unwrap();
+        fs::write(&built, "newer pdf").unwrap();
+        place_file(&built, &dest).unwrap();
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "newer pdf");
+        let names: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 3, "{names:?}");
+    }
+
+    /// Real pdflatex runs, skipped where TeX Live is not installed.
+    fn have_latex() -> bool {
+        let ok = latex_binary().is_some() && which("bibtex").is_some();
+        if !ok {
+            eprintln!("skipping: no pdflatex/bibtex");
+        }
+        ok
+    }
+
+    const BEAMER_DECK: &str = r"\documentclass{beamer}
+\begin{document}
+\begin{frame}{Hello}Cite \cite{knuth}.\note{Say hello}\end{frame}
+\begin{frame}{References}\bibliographystyle{plain}\bibliography{refs}\end{frame}
+\end{document}
+";
+    const BIB: &str = "@book{knuth, author={Donald Knuth}, title={The TeXbook}, year={1984}, publisher={Addison-Wesley}}\n";
+
+    #[test]
+    fn compiles_a_beamer_deck_with_bibliography() {
+        if !have_latex() {
+            return;
+        }
+        let root = PrivateDir::new("test-deck").unwrap();
+        // A backtick in the folder name used to reach latexmk's shell string.
+        let deck = root.path().join("my `touch BACKTICK` talk");
+        fs::create_dir(&deck).unwrap();
+        fs::write(deck.join("talk.tex"), BEAMER_DECK).unwrap();
+        fs::write(deck.join("refs.bib"), BIB).unwrap();
+        // A stale, hostile .aux from "an earlier run" must never be read back.
+        fs::write(deck.join("talk.aux"), "\\errmessage{STALE AUX WAS READ}\n").unwrap();
+        let r = compile_tex(deck.join("talk.tex").to_string_lossy().into());
+        assert!(r.ok, "{}", r.log);
+        let pdf = deck.join("talk.pdf");
+        assert_eq!(r.pdf_path.as_deref(), Some(pdf.to_str().unwrap()));
+        assert!(fs::read(&pdf).unwrap().starts_with(b"%PDF"));
+        // Only the PDF came back; no build products, no temp file.
+        let mut names: Vec<String> = fs::read_dir(&deck).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into()).collect();
+        names.sort();
+        assert_eq!(names, ["refs.bib", "talk.aux", "talk.pdf", "talk.tex"]);
+        assert!(!root.path().join("BACKTICK").exists());
+        assert!(!Path::new("BACKTICK").exists());
+        // The bibliography really went through BibTeX: the label is resolved.
+        let pdftotext = std::process::Command::new("pdftotext").arg(&pdf).arg("-").output();
+        if let Ok(out) = pdftotext {
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(text.contains("Knuth") && text.contains("[1]"), "{text}");
+        }
+    }
+
+    #[test]
+    fn aux_and_bibstyle_injections_run_nothing() {
+        if !have_latex() {
+            return;
+        }
+        let root = PrivateDir::new("test-attack").unwrap();
+        let marker1 = root.path().join("marker-aux");
+        let marker2 = root.path().join("marker-bst");
+        let tex = format!(
+            r#"\documentclass{{article}}
+\makeatletter
+\AtBeginDocument{{\immediate\write\@auxout{{\string\@input{{touch {m1}|}}}}%
+\immediate\write\@auxout{{\string\bibstyle{{";touch {m2};"}}}}}}
+\makeatother
+\begin{{document}}
+Hi \cite{{knuth}}.
+\bibliography{{refs}}
+\end{{document}}
+"#,
+            m1 = marker1.display(),
+            m2 = marker2.display()
+        );
+        fs::write(root.path().join("evil.tex"), tex).unwrap();
+        fs::write(root.path().join("refs.bib"), BIB).unwrap();
+        let r = compile_tex(root.path().join("evil.tex").to_string_lossy().into());
+        // The bogus style makes BibTeX fail; what matters is that no command ran.
+        assert!(!marker1.exists(), "aux \\@input pipe executed");
+        assert!(!marker2.exists(), "bibstyle reached a shell");
+        if !r.ok {
+            assert!(r.log.contains("biber"), "hint missing: {}", r.log);
+        }
+    }
+
+    #[test]
+    fn links_in_the_deck_folder_reach_nothing_outside() {
+        use std::os::unix::fs::symlink;
+        if !have_latex() {
+            return;
+        }
+        let root = PrivateDir::new("test-links").unwrap();
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret.tex"), "SECRET").unwrap();
+        let deck = root.path().join("deck");
+        fs::create_dir(&deck).unwrap();
+        symlink("../outside", deck.join("a")).unwrap();
+        fs::write(deck.join(".hidden.tex"), "HIDDEN").unwrap();
+        let read_tex = r"\documentclass{article}
+\begin{document}
+\IfFileExists{a/secret.tex}{\errmessage{LEAK: read through link}}{}
+\IfFileExists{.hidden.tex}{\errmessage{LEAK: dot file}}{}
+\IfFileExists{/etc/hostname}{\errmessage{LEAK: absolute path}}{}
+ok
+\end{document}
+";
+        fs::write(deck.join("read.tex"), read_tex).unwrap();
+        let r = compile_tex(deck.join("read.tex").to_string_lossy().into());
+        assert!(r.ok, "{}", r.log);
+
+        let write_tex = r"\documentclass{article}
+\newwrite\w
+\immediate\openout\w=a/x.desktop
+\immediate\write\w{[Desktop Entry]}
+\immediate\closeout\w
+\begin{document}ok\end{document}
+";
+        fs::write(deck.join("write.tex"), write_tex).unwrap();
+        let _ = compile_tex(deck.join("write.tex").to_string_lossy().into());
+        assert!(!outside.join("x.desktop").exists(), "wrote through the link");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn refuses_a_linked_output_pdf() {
+        use std::os::unix::fs::symlink;
+        if !have_latex() {
+            return;
+        }
+        let root = PrivateDir::new("test-outlink").unwrap();
+        let victim = root.path().join("victim");
+        fs::write(&victim, "keep me").unwrap();
+        fs::write(root.path().join("t.tex"), r"\documentclass{article}\begin{document}x\end{document}").unwrap();
+        symlink(&victim, root.path().join("t.pdf")).unwrap();
+        let r = compile_tex(root.path().join("t.tex").to_string_lossy().into());
+        assert!(!r.ok);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+    }
 }
 
 pub fn run() {
@@ -626,7 +1183,6 @@ pub fn run() {
             file_exists,
             allow_deck,
             read_text,
-            tex_candidates,
             compile_tex,
             latex_engine,
             convert_office,

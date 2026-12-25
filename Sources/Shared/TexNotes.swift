@@ -43,8 +43,13 @@ enum TexNotes {
         let nav = navURL ?? texURL.deletingPathExtension().appendingPathExtension("nav")
         let ranges = readText(nav).map(framePages) ?? []
 
-        var byPage: [Int: String] = [:]
-        for (frame, note) in notes {
+        // Collected per page and joined once: appending to the joined string
+        // copied it for every note, which a page shared by many notes made
+        // quadratic. The total is capped, because a `.nav` range repeats a note
+        // on every page it covers.
+        var parts: [Int: [String]] = [:]
+        var budget = maxOutputBytes
+        for (frame, note) in notes.sorted(by: { $0.key < $1.key }) {
             let pages: ClosedRange<Int>
             if frame < ranges.count {
                 pages = ranges[frame]
@@ -58,12 +63,21 @@ enum TexNotes {
             let lo = max(0, pages.lowerBound)
             let hi = min(pages.upperBound, pageCount - 1)
             guard lo <= hi else { continue }
+            let cost = note.utf8.count + 2
             for p in lo...hi {
-                byPage[p] = byPage[p].map { $0 + "\n\n" + note } ?? note
+                guard budget >= cost else { break }
+                budget -= cost
+                parts[p, default: []].append(note)
             }
         }
+        let byPage = parts.mapValues { $0.joined(separator: "\n\n") }
         return (byPage, !ranges.isEmpty)
     }
+
+    /// Bounds on the parse result. A real deck has a few hundred notes and well
+    /// under a megabyte of note text, even with every page of a frame repeated.
+    private static let maxNotes = 20_000
+    private static let maxOutputBytes = 16 << 20
 
     // MARK: - File reading
 
@@ -73,9 +87,9 @@ enum TexNotes {
     private static let maxTextBytes = 4 << 20
 
     private static func readText(_ url: URL) -> String? {
-        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-              size <= maxTextBytes else { return nil }
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        // Checked on the open file, not the path: a size taken from the path is
+        // a link's own, and `/dev/zero` or a huge target behind it passed.
+        guard let data = CappedFile.read(url, cap: maxTextBytes) else { return nil }
         return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
     }
 
@@ -84,9 +98,11 @@ enum TexNotes {
     /// Each `\beamer@framepages {start}{end}` in the `.nav` file gives the 1-based
     /// page range of a frame, emitted once per frame in document order. Converted
     /// here to 0-based closed ranges.
+    private static let framePagesRegex =
+        try? NSRegularExpression(pattern: #"\\beamer@framepages\s*\{(\d+)\}\{(\d+)\}"#)
+
     private static func framePages(_ nav: String) -> [ClosedRange<Int>] {
-        let pattern = #"\\beamer@framepages\s*\{(\d+)\}\{(\d+)\}"#
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return [] }
+        guard let re = framePagesRegex else { return [] }
         let ns = nav as NSString
         var ranges: [ClosedRange<Int>] = []
         for m in re.matches(in: nav, range: NSRange(location: 0, length: ns.length)) {
@@ -106,7 +122,8 @@ enum TexNotes {
     private static func framesWithNotes(in rawSource: String) -> [Int: String] {
         let chars = Array(stripComments(rawSource))
         let n = chars.count
-        var notes: [Int: String] = [:]
+        var notes: [Int: [String]] = [:]   // joined once at the end, not per note
+        var noteCount = 0
         var frame = -1            // index of the most recently opened frame
         var i = 0
         // An unterminated `{` makes `bracedGroup` walk to the end of the source,
@@ -114,7 +131,7 @@ enum TexNotes {
         // budget a well-formed source never comes close to exhausting.
         var scanBudget = 8 * n + (1 << 20)
 
-        while i < n {
+        while i < n, noteCount < maxNotes {
             guard chars[i] == "\\" else { i += 1; continue }
 
             // Read the control-word name (letters/`@`) following the backslash.
@@ -143,7 +160,8 @@ enum TexNotes {
                 if let (body, after) = bracedGroup(chars, k, &scanBudget) {
                     let text = cleanup(body)
                     if frame >= 0, !text.isEmpty {
-                        notes[frame] = notes[frame].map { $0 + "\n\n" + text } ?? text
+                        notes[frame, default: []].append(text)
+                        noteCount += 1
                     }
                     i = after
                 } else {
@@ -153,7 +171,7 @@ enum TexNotes {
                 i = j
             }
         }
-        return notes
+        return notes.mapValues { $0.joined(separator: "\n\n") }
     }
 
     private static func skipSpaces(_ c: [Character], _ i: Int) -> Int {
@@ -224,7 +242,7 @@ enum TexNotes {
         var s = tex
 
         // List markup → bullets / blank lines.
-        s = regexReplace(s, #"\\(begin|end)\s*\{(itemize|enumerate|description)\}"#, "\n")
+        s = regexReplace(s, listMarkup, "\n")
         s = s.replacingOccurrences(of: "\\item", with: "\n• ")
         s = s.replacingOccurrences(of: "\\par", with: "\n\n")
         s = s.replacingOccurrences(of: "\\\\", with: "\n")          // explicit line break
@@ -241,21 +259,67 @@ enum TexNotes {
         // whitespace runs cannot trade characters and `[^\]]` cannot swallow the
         // rest of the body — either would make a pass quadratic.
         for _ in 0..<3 {
-            s = regexReplace(s, #"\\[a-zA-Z@]+\*?\s*(?:(\[[^\]]{0,200}\])\s*)?\{([^{}]*)\}"#, "$2")
+            s = regexReplace(s, simpleCommand, "$2")
         }
-        s = regexReplace(s, #"\\[a-zA-Z@]+\*?"#, "")
+        s = regexReplace(s, bareCommand, "")
         s = s.replacingOccurrences(of: "{", with: "")
         s = s.replacingOccurrences(of: "}", with: "")
 
         // Tidy whitespace.
-        s = regexReplace(s, #"[ \t]+"#, " ")
-        s = regexReplace(s, #"\n{3,}"#, "\n\n")
+        s = regexReplace(s, spaceRun, " ")
+        s = regexReplace(s, blankLines, "\n\n")
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func regexReplace(_ s: String, _ pattern: String, _ template: String) -> String {
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return s }
+    // Compiled once, not once per note: a deck with thousands of notes paid for
+    // every pattern again on each.
+    private static let listMarkup = regex(#"\\(begin|end)\s*\{(itemize|enumerate|description)\}"#)
+    private static let simpleCommand = regex(#"\\[a-zA-Z@]+\*?\s*(?:(\[[^\]]{0,200}\])\s*)?\{([^{}]*)\}"#)
+    private static let bareCommand = regex(#"\\[a-zA-Z@]+\*?"#)
+    private static let spaceRun = regex(#"[ \t]+"#)
+    private static let blankLines = regex(#"\n{3,}"#)
+
+    private static func regex(_ pattern: String) -> NSRegularExpression? {
+        try? NSRegularExpression(pattern: pattern)
+    }
+
+    private static func regexReplace(_ s: String, _ re: NSRegularExpression?, _ template: String) -> String {
+        guard let re else { return s }
         let range = NSRange(location: 0, length: (s as NSString).length)
         return re.stringByReplacingMatches(in: s, range: range, withTemplate: template)
+    }
+}
+
+/// Reads a small file without trusting what its path points at. The type and
+/// size are checked on the open descriptor, so the file checked is the file read:
+/// a size taken from the path is a symbolic link's own, which let `/dev/zero` or
+/// a huge target through.
+enum CappedFile {
+    /// The whole file if it is a regular file of at most `cap` bytes, else `nil`.
+    /// With `followLinks: false` a symbolic link is refused instead of read
+    /// through. Opened non-blocking, so a FIFO in its place cannot stall the
+    /// caller in `open`.
+    static func read(_ url: URL, cap: Int, followLinks: Bool = true) -> Data? {
+        var flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC
+        if !followLinks { flags |= O_NOFOLLOW }
+        let fd = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return open(path, flags)
+        }
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_mode & mode_t(0o170000) == mode_t(0o100000),
+              st.st_size <= off_t(cap) else { return nil }
+        // Read to EOF but never past the cap: a file that grew since the fstat
+        // is refused, not truncated.
+        var data = Data()
+        do {
+            while data.count <= cap,
+                  let chunk = try handle.read(upToCount: cap + 1 - data.count), !chunk.isEmpty {
+                data.append(chunk)
+            }
+        } catch { return nil }
+        return data.count <= cap ? data : nil
     }
 }

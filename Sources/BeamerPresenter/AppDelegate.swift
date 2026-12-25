@@ -156,10 +156,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func installStatusItem() {
         guard statusItem == nil else { return }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.image = NSImage(systemSymbolName: "rectangle.on.rectangle.angled",
-                                     accessibilityDescription: AppInfo.name)
+        item.button?.image = Self.statusIcon()
         item.menu = buildStatusMenu()
         statusItem = item
+    }
+
+    /// Mina's head as a template image (rendered by Tools/make_icon.py, copied
+    /// in by build-app.sh) so the menu bar tints it for light/dark itself.
+    /// Falls back to an SF Symbol when the bundle lacks it (e.g. `swift run`).
+    private static func statusIcon() -> NSImage? {
+        guard let image = Bundle.main.image(forResource: "StatusIcon") else {
+            return NSImage(systemSymbolName: "rectangle.on.rectangle.angled",
+                           accessibilityDescription: AppInfo.name)
+        }
+        image.isTemplate = true
+        image.size = NSSize(width: 18, height: 18)
+        image.accessibilityDescription = AppInfo.name
+        return image
     }
 
     private func buildStatusMenu() -> NSMenu {
@@ -907,6 +920,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     /// Opens a picked file: a `.pdf` directly; a `.tex` via its sibling PDF or by
     /// compiling it; a PowerPoint/ODP by converting it with LibreOffice.
     private func load(url rawURL: URL) {
+        // One at a time: a Dock drop or Finder open arriving while the trust prompt
+        // is up or a build runs must not stack a second prompt or race the first.
+        guard !makeInProgress else { NSSound.beep(); return }
         // Opening another deck would discard the current one's edits — offer to save.
         guard confirmDiscardOrSave() else { return }
         switch rawURL.pathExtension.lowercased() {
@@ -951,8 +967,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
     }
 
+    /// True from the trust prompt until a compile or conversion has finished.
+    private var makeInProgress = false
+
+    /// Asks before running a document's toolchain: compiling a `.tex` or converting
+    /// with LibreOffice runs code the document carries. Every open path (panel,
+    /// window drop, Dock/Finder, recents and favourites) reaches the makers
+    /// through `load(url:)`, so this is the one place it is asked.
+    private func confirmRunsDocumentCode(_ url: URL, verb: String, warning: String) -> Bool {
+        makeInProgress = true
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "\(verb) \(url.lastPathComponent)?"
+        alert.informativeText = warning
+        alert.addButton(withTitle: verb)
+        alert.addButton(withTitle: "Cancel")
+        let confirmed = alert.runModal() == .alertFirstButtonReturn
+        if !confirmed { makeInProgress = false }
+        return confirmed
+    }
+
     private func latexMaker(_ texURL: URL) {
         if let engine = Dependencies.latexEngine() {
+            guard confirmRunsDocumentCode(
+                texURL, verb: "Compile",
+                warning: "Compiling runs code from the document. Only compile projects you trust.") else { return }
             convertToPDF(texURL, title: "Compiling \(texURL.lastPathComponent)…",
                          detail: "Running LaTeX…",
                          work: { Dependencies.compile(texURL: texURL, engine: engine) },
@@ -964,6 +1003,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func libreOfficeMaker(_ url: URL) {
         if let soffice = Dependencies.soffice() {
+            guard confirmRunsDocumentCode(
+                url, verb: "Convert",
+                warning: "Converting runs code from the document. Only convert files you trust.") else { return }
             convertToPDF(url, title: "Converting \(url.lastPathComponent)…",
                          detail: "Using LibreOffice…",
                          work: { Dependencies.convertToPDF(url, soffice: soffice) },
@@ -983,6 +1025,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         Task { @MainActor in
             let result = await Task.detached(operation: work).value
             hideCompileHUD()
+            makeInProgress = false
             switch result {
             case .success(let pdf): loadPDF(pdf)
             case .failure(let log): onFailure("Failed.\n\n\(log)")

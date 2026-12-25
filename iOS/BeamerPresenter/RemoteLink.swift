@@ -11,15 +11,23 @@ import MultipeerConnectivity
 /// commands, shows the pushed state). The session data channel is encrypted;
 /// discovery is not, so nothing private goes into `discoveryInfo`.
 ///
-/// Pairing (protocol 7, mutual): the presenter shows a random 4-digit code and
-/// advertises a random nonce. The remote sends HMAC-SHA256 over that nonce and
-/// one of its own, keyed by the code, as the invitation `context` — the code
-/// itself never travels — and the presenter proves the same secret back over the
-/// session before the remote trusts it, so a rogue advertiser cannot pose as the
-/// talk. Only one remote is admitted at a time, further invitations are
-/// declined, and the code is re-rolled when that remote drops and after a few
-/// bad attempts, so a code that leaked or is being guessed at does not stay
-/// valid. Everything a peer sends is ignored until it is the verified peer.
+/// Pairing (protocol 8, mutual): the presenter shows a random 6-digit code and
+/// advertises a random nonce. The remote lists the presenters it finds by name
+/// and sends nothing until the user picks one and types the code; only then does
+/// it send that one peer HMAC-SHA256 over both nonces, keyed by the code, as the
+/// invitation `context` — the code itself never travels — and the presenter
+/// proves the same secret back over the session before the remote trusts it.
+/// Only one remote is admitted at a time and further invitations are declined.
+/// A peer that sends 3 bad proofs is ignored for a minute, and all proofs are
+/// rate-limited, instead of re-rolling the code on anyone's failures (which let
+/// any device keep the iPad's code changing under the speaker). The code is
+/// re-rolled on every successful pairing, when that remote drops, and on request.
+/// Everything a peer sends is ignored until it is the verified peer.
+///
+/// Known limit: whoever receives a proof can brute-force a 6-digit code offline,
+/// so the remote must only ever prove to the presenter the user chose. Letting the
+/// presenter prove first would just move that leak to any rogue remote. Closing it
+/// for real needs a PAKE (SPAKE2/CPace) or a high-entropy secret shown as a QR code.
 @MainActor
 final class RemoteLink: NSObject, ObservableObject {
     enum Role { case presenter, remote }
@@ -27,18 +35,38 @@ final class RemoteLink: NSObject, ObservableObject {
     /// Remote side: why the last pairing attempt failed.
     enum PairingFailure { case wrongCode, unreachable }
 
+    /// Remote side: whether a discovered presenter speaks our pairing protocol.
+    enum Compatibility: Hashable { case compatible, presenterOutdated, remoteOutdated }
+
+    /// Remote side: a presenter seen while browsing, offered to the user by name.
+    /// The name is self-chosen by the advertiser, so it is a hint, not an identity.
+    struct DiscoveredPresenter: Identifiable, Hashable {
+        let id: MCPeerID
+        /// When it was first seen, to tell apart rows that share a name.
+        let order: Int
+        let compatibility: Compatibility
+        var name: String { id.displayName }
+    }
+
     @Published private(set) var connected = false
     @Published private(set) var peerName: String?
     @Published private(set) var presenterState: PresenterState?   // remote side
 
-    /// Presenter side: the 4-digit code to show on screen; the remote must enter it.
+    /// Presenter side: the 6-digit code to show on screen; the remote must enter it.
     @Published private(set) var pairingCode = ""
     /// Presenter side: invitations declined for a bad code since the last pairing.
     @Published private(set) var rejectedAttempts = 0
     /// Remote side: a presenter has been discovered nearby (prompt for the code).
     @Published private(set) var foundPresenter = false
+    /// Remote side: the presenters discovered nearby, sorted by name, for the user
+    /// to pick from — nobody is sent a proof of the code without being picked.
+    @Published private(set) var presenters: [DiscoveredPresenter] = []
     /// Remote side: why the last pairing attempt failed, `nil` while none has.
     @Published private(set) var pairingFailure: PairingFailure?
+    /// Remote side: an invitation is out and has neither paired nor failed yet.
+    /// A second attempt meanwhile would replace the nonce the presenter's answer
+    /// is checked against, so the remote would reject the very pairing it made.
+    @Published private(set) var pairingInProgress = false
 
     /// Remote side: the last pairing attempt failed — let the user retry.
     var pairingFailed: Bool { pairingFailure != nil }
@@ -46,12 +74,25 @@ final class RemoteLink: NSObject, ObservableObject {
     /// Presenter side: called when a command arrives from the remote.
     var onCommand: ((RemoteCommand) -> Void)?
 
-    private static let protocolVersion = 7
-    private static let codeDigits = 4
+    // 8: 6-digit codes. A 7 remote would only ever send 4-digit proofs.
+    private static let protocolVersion = 8
+    static let codeDigits = 6
     private static let nonceBytes = 16
     private static let nonceKey = "n"
-    /// Declined codes before the presenter re-rolls (a 4-digit space is small).
-    private static let rejectsBeforeReroll = 5
+    /// Advertised (not secret), so a remote can tell an outdated presenter apart
+    /// from a wrong code. Presenters from before it existed advertise only "n".
+    private static let versionKey = "v"
+    /// Anyone can advertise, so the picker keeps at most this many presenters
+    /// (memory only; the list scrolls, so it is high enough not to be a cheap
+    /// way to crowd the real iPad out).
+    private static let maxListed = 256
+    /// Bad proofs from one peer before the presenter ignores it for `lockout`.
+    private static let failuresBeforeLockout = 3
+    private static let lockout: TimeInterval = 60
+    /// Bad proofs from all peers per `lockout` window before every invitation is
+    /// declined. A fresh `MCPeerID` costs nothing, so the per-peer limit alone
+    /// does not bound online guessing.
+    private static let failuresPerWindow = 10
     /// An accepted invitation that never connects must not block pairing.
     private static let pendingTimeout: TimeInterval = 20
 
@@ -73,14 +114,23 @@ final class RemoteLink: NSObject, ObservableObject {
     private var pendingNonce = Data()
     private var pendingSince = Date.distantPast
 
-    // Presenter side: the nonce published alongside the code.
+    // Presenter side: the nonce published alongside the code, and recent bad
+    // proofs per peer and overall (pruned after `lockout`).
     private var pairingNonce = Data()
+    private struct Failures { var count: Int; var last: Date }
+    private var peerFailures: [MCPeerID: Failures] = [:]
+    private var recentFailures: [Date] = []
 
     // Remote side: presenters seen while browsing (with their nonce), the code
-    // the user typed, and the nonce sent to each invited presenter.
-    private var foundPeers: [MCPeerID: Data] = [:]
+    // the user typed, and the nonce sent to the one presenter invited.
+    private struct Found { var nonce: Data; let version: Int; let order: Int }
+    private var foundPeers: [MCPeerID: Found] = [:]
+    private var seenCount = 0
     private var remoteCode = ""
     private var invitedNonces: [MCPeerID: Data] = [:]
+    // The presenter nonce the proof was made over, so a re-advertised nonce that
+    // arrives mid-handshake cannot make the presenter's answer look wrong.
+    private var invitedPresenterNonce = Data()
     private var reachedConnecting = false
     private var attempt = 0
     private var pairingTimeout: Task<Void, Never>?
@@ -108,51 +158,74 @@ final class RemoteLink: NSObject, ObservableObject {
         session.disconnect()
         connected = false; peerName = nil; presenterState = nil
         pairingCode = ""; pairingNonce = Data(); rejectedAttempts = 0
-        foundPresenter = false; pairingFailure = nil
+        peerFailures.removeAll(); recentFailures.removeAll()
+        foundPresenter = false; presenters = []; pairingFailure = nil; pairingInProgress = false
         verifiedPeer = nil; pendingPeer = nil; pendingNonce = Data()
-        foundPeers.removeAll(); invitedNonces.removeAll()
+        foundPeers.removeAll(); invitedNonces.removeAll(); invitedPresenterNonce = Data()
         remoteCode = ""; reachedConnecting = false
     }
 
     /// Presenter side: advertise a fresh code and nonce. Called on start and on
-    /// every re-roll, so neither a leaked code nor a partly-enumerated one lives
-    /// longer than the pairing it was shown for.
+    /// every re-roll, so a leaked code does not outlive the pairing it was shown for.
     private func startAdvertising() {
         guard role == .presenter else { return }
         advertiser?.stopAdvertisingPeer()
         pairingCode = Self.makeCode()
         pairingNonce = Self.makeNonce()
-        let info = [Self.nonceKey: pairingNonce.base64EncodedString()]
+        let info = [Self.nonceKey: pairingNonce.base64EncodedString(),
+                    Self.versionKey: String(Self.protocolVersion)]
         let a = MCNearbyServiceAdvertiser(peer: myPeerID, discoveryInfo: info, serviceType: serviceType)
         a.delegate = self
         a.startAdvertisingPeer()
         advertiser = a
     }
 
-    /// Remote side: try to pair with the discovered presenter(s) using `code`.
-    func connect(code: String) {
+    /// Presenter side: show a new code on request (e.g. it was seen by the room).
+    func newPairingCode() {
+        guard role == .presenter, advertiser != nil else { return }
+        startAdvertising()
+    }
+
+    /// Remote side: whether another discovered presenter uses the same name, so
+    /// the user is warned that one of them may be posing as the other.
+    func isAmbiguous(_ presenter: DiscoveredPresenter) -> Bool {
+        presenters.contains { $0.id != presenter.id && $0.name == presenter.name }
+    }
+
+    /// Remote side: for a name shared by several presenters, this one's place in
+    /// the order they were first seen (1-based); `nil` when the name is unique.
+    func duplicateRank(_ presenter: DiscoveredPresenter) -> Int? {
+        let same = presenters.filter { $0.name == presenter.name }
+        guard same.count > 1 else { return nil }
+        return same.filter { $0.order < presenter.order }.count + 1
+    }
+
+    /// Remote side: try to pair with the presenter the user picked, using `code`.
+    /// The proof goes to that one peer only: anyone who receives it can recover
+    /// the code offline, so it is never broadcast to everything that advertises.
+    func connect(code: String, to presenter: DiscoveredPresenter) {
         let trimmed = code.trimmingCharacters(in: .whitespaces)
-        guard role == .remote, trimmed.count == Self.codeDigits else { return }
+        guard role == .remote, !connected, !pairingInProgress,
+              trimmed.count == Self.codeDigits,
+              trimmed.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let found = foundPeers[presenter.id],
+              found.version == Self.protocolVersion else { return }
+        let presenterNonce = found.nonce
         remoteCode = trimmed
         pairingFailure = nil
         attempt += 1
         invitedNonces.removeAll()
         reachedConnecting = false
-        inviteFoundPeers()
-    }
-
-    private func inviteFoundPeers() {
-        guard role == .remote, !connected, !remoteCode.isEmpty, !foundPeers.isEmpty else { return }
-        for (peer, presenterNonce) in foundPeers where invitedNonces[peer] == nil {
-            let nonce = Self.makeNonce()
-            let request = PairingRequest(bpPairing: Self.protocolVersion, nonce: nonce,
-                                         proof: Self.proof("remote", code: remoteCode,
-                                                           presenterNonce: presenterNonce,
-                                                           remoteNonce: nonce))
-            guard let data = try? JSONEncoder().encode(request) else { continue }
-            invitedNonces[peer] = nonce
-            browser?.invitePeer(peer, to: session, withContext: data, timeout: 12)
-        }
+        let nonce = Self.makeNonce()
+        let request = PairingRequest(bpPairing: Self.protocolVersion, nonce: nonce,
+                                     proof: Self.proof("remote", code: remoteCode,
+                                                       presenterNonce: presenterNonce,
+                                                       remoteNonce: nonce))
+        guard let data = try? JSONEncoder().encode(request) else { return }
+        invitedNonces[presenter.id] = nonce
+        invitedPresenterNonce = presenterNonce
+        pairingInProgress = true
+        browser?.invitePeer(presenter.id, to: session, withContext: data, timeout: 12)
         startPairingTimeout()
     }
 
@@ -169,6 +242,10 @@ final class RemoteLink: NSObject, ObservableObject {
             // Reaching .connecting means the presenter accepted the proof, so the
             // code was right and the link, not the code, is what failed.
             self.pairingFailure = self.reachedConnecting ? .unreachable : .wrongCode
+            self.pairingInProgress = false
+            // A session that connected but never proved itself would keep the
+            // presenter thinking it is paired (and declining everyone); drop it.
+            if self.reachedConnecting { self.session.disconnect() }
         }
     }
 
@@ -182,6 +259,10 @@ final class RemoteLink: NSObject, ObservableObject {
         peerName = peerID.displayName
         rejectedAttempts = 0
         connected = true
+        // The proof above used the old code; nobody can reuse it from here on.
+        // Only the code changes: the advertised nonce stays, so the remote is
+        // not handed a new one while it is still checking this proof.
+        pairingCode = Self.makeCode()
     }
 
     /// Remote side: accept the link only once the presenter has proved the code
@@ -189,14 +270,15 @@ final class RemoteLink: NSObject, ObservableObject {
     private func verifyPresenterProof(_ frame: PairingFrame, from peerID: MCPeerID) {
         guard role == .remote, verifiedPeer == nil,
               frame.bpPairing == Self.protocolVersion,
-              let presenterNonce = foundPeers[peerID],
               let remoteNonce = invitedNonces[peerID],
               Self.isValidProof(frame.proof, "presenter", code: remoteCode,
-                                presenterNonce: presenterNonce, remoteNonce: remoteNonce) else { return }
+                                presenterNonce: invitedPresenterNonce,
+                                remoteNonce: remoteNonce) else { return }
         pairingTimeout?.cancel(); pairingTimeout = nil
         verifiedPeer = peerID
         peerName = peerID.displayName
         pairingFailure = nil
+        pairingInProgress = false
         connected = true
     }
 
@@ -209,14 +291,32 @@ final class RemoteLink: NSObject, ObservableObject {
         try? session.send(data, toPeers: [peer], with: .reliable)
     }
 
-    /// Presenter side: a bad code. Count it, and re-roll code and nonce every few
-    /// attempts so the 4-digit space cannot be enumerated.
-    private func noteRejectedInvitation() {
-        rejectedAttempts += 1
-        if rejectedAttempts % Self.rejectsBeforeReroll == 0 { startAdvertising() }
+    /// Presenter side: whether invitations from `peer` are ignored right now —
+    /// it sent too many bad proofs lately, or everyone together did.
+    /// Checked before the proof on purpose: while the global limit holds, a right
+    /// guess is declined too, or the limit would not slow guessing at all. The
+    /// price is a residual DoS: ~10 bogus proofs a minute keep pairing blocked.
+    private func isLockedOut(_ peer: MCPeerID, now: Date = Date()) -> Bool {
+        peerFailures = peerFailures.filter { now.timeIntervalSince($0.value.last) < Self.lockout }
+        recentFailures.removeAll { now.timeIntervalSince($0) >= Self.lockout }
+        if recentFailures.count >= Self.failuresPerWindow { return true }
+        return (peerFailures[peer]?.count ?? 0) >= Self.failuresBeforeLockout
     }
 
-    private static func makeCode() -> String { String(format: "%04d", Int.random(in: 0...9999)) }
+    /// Presenter side: a bad proof. Count it against that peer only; the code
+    /// stays, so a stranger's failures cannot change it under the speaker.
+    private func noteRejectedInvitation(from peer: MCPeerID, now: Date = Date()) {
+        rejectedAttempts += 1
+        var f = peerFailures[peer] ?? Failures(count: 0, last: now)
+        f.count += 1
+        f.last = now
+        peerFailures[peer] = f
+        recentFailures.append(now)
+    }
+
+    private static func makeCode() -> String {
+        String(format: "%06d", Int.random(in: 0...999_999))
+    }
 
     private static func makeNonce() -> Data {
         SymmetricKey(size: .bits128).withUnsafeBytes { Data($0) }
@@ -307,6 +407,7 @@ extension RemoteLink: MCSessionDelegate {
                     if self.role == .remote, self.verifiedPeer == nil,
                        self.invitedNonces[peerID] != nil {
                         self.pairingFailure = self.reachedConnecting ? .unreachable : .wrongCode
+                        self.pairingInProgress = false
                     }
                 }
             @unknown default: break
@@ -350,7 +451,8 @@ extension RemoteLink: MCNearbyServiceAdvertiserDelegate {
             guard self.verifiedPeer == nil, self.pendingPeer == nil else {
                 invitationHandler(false, nil); return
             }
-            // Not a BeamerPresenter 7 remote at all — not a guess at the code.
+            if self.isLockedOut(peerID) { invitationHandler(false, nil); return }
+            // Not a BeamerPresenter 8 remote at all — not a guess at the code.
             guard let data = context,
                   let request = try? JSONDecoder().decode(PairingRequest.self, from: data),
                   request.bpPairing == Self.protocolVersion,
@@ -362,7 +464,7 @@ extension RemoteLink: MCNearbyServiceAdvertiserDelegate {
                                     presenterNonce: self.pairingNonce,
                                     remoteNonce: request.nonce) else {
                 invitationHandler(false, nil)
-                self.noteRejectedInvitation()
+                self.noteRejectedInvitation(from: peerID)
                 return
             }
             self.pendingPeer = peerID
@@ -377,14 +479,24 @@ extension RemoteLink: MCNearbyServiceBrowserDelegate {
     nonisolated func browser(_ browser: MCNearbyServiceBrowser, foundPeer peerID: MCPeerID,
                              withDiscoveryInfo info: [String: String]?) {
         Task { @MainActor in
-            // Only a BeamerPresenter 7 presenter advertises a pairing nonce.
+            // Only a BeamerPresenter 7+ presenter advertises a pairing nonce. No
+            // invitation goes out here: the user has to pick this peer first.
             guard let encoded = info?[Self.nonceKey],
                   let nonce = Data(base64Encoded: encoded),
                   nonce.count == Self.nonceBytes else { return }
-            self.foundPeers[peerID] = nonce
-            self.foundPresenter = true
-            // If the user already entered a code, invite this freshly-found peer too.
-            if !self.remoteCode.isEmpty { self.inviteFoundPeers() }
+            // No version key: a 7 presenter, which still shows 4-digit codes.
+            let version = info?[Self.versionKey].flatMap { Int($0) } ?? 7
+            if var known = self.foundPeers[peerID] {
+                // Same peer re-advertising (its code was re-rolled): new nonce,
+                // same place in the list.
+                known.nonce = nonce
+                self.foundPeers[peerID] = known
+            } else {
+                guard self.foundPeers.count < Self.maxListed else { return }
+                self.seenCount += 1
+                self.foundPeers[peerID] = Found(nonce: nonce, version: version, order: self.seenCount)
+            }
+            self.refreshPresenters()
         }
     }
 
@@ -392,7 +504,27 @@ extension RemoteLink: MCNearbyServiceBrowserDelegate {
         Task { @MainActor in
             self.foundPeers[peerID] = nil
             self.invitedNonces[peerID] = nil
-            self.foundPresenter = !self.foundPeers.isEmpty
+            self.refreshPresenters()
         }
+    }
+}
+
+extension RemoteLink {
+    /// Remote side: republish the discovered presenters for the picker.
+    fileprivate func refreshPresenters() {
+        presenters = foundPeers.map { peer, found in
+            let compatibility: Compatibility =
+                found.version < Self.protocolVersion ? .presenterOutdated
+                : found.version > Self.protocolVersion ? .remoteOutdated : .compatible
+            return DiscoveredPresenter(id: peer, order: found.order, compatibility: compatibility)
+        }
+        .sorted {
+            switch $0.name.localizedCaseInsensitiveCompare($1.name) {
+            case .orderedAscending: return true
+            case .orderedDescending: return false
+            case .orderedSame: return $0.order < $1.order
+            }
+        }
+        foundPresenter = !presenters.isEmpty
     }
 }

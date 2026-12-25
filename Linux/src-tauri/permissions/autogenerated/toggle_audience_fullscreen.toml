@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-toggle-audience-fullscreen"
+description = "Enables the toggle_audience_fullscreen command without any pre-configured scope."
+commands.allow = ["toggle_audience_fullscreen"]
+
+[[permission]]
+identifier = "deny-toggle-audience-fullscreen"
+description = "Denies the toggle_audience_fullscreen command without any pre-configured scope."
+commands.deny = ["toggle_audience_fullscreen"]

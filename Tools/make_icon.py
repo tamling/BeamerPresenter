@@ -203,6 +203,59 @@ def render(S, pal=NIGHT, bleed=False):
 
     return buf
 
+# ---------------------------------------------------------------- menu bar
+
+def render_status(S, eyes=True):
+    """Mina's head as a menu-bar template image: pure black on transparent,
+    only alpha carries the shape (macOS tints template images for the menu bar's
+    appearance itself). Ears + round head, eyes cut out as her closed smile.
+
+    At 18px the 1px edge AA of `fill_rr` is too coarse, so this one supersamples
+    (8×8 per pixel) a plain inside/outside test and averages it into alpha.
+    Coordinates are in units of S, so 18px and 36px are the same drawing.
+    """
+    cx = 0.5
+    hy, hw, hh = 0.62, 0.90, 0.70            # head: wider than tall
+    ears = [((cx + sx * 0.10, 0.36), (cx + sx * 0.42, 0.47),
+             (cx + sx * 0.39, 0.06)) for sx in (-1, 1)]
+    ear_r = 0.035
+    # Closed, content eyes: a shallow upward arc, like the app icon's.
+    ex, ey, erx, ery, eth = 0.205, 0.665, 0.115, 0.075, 0.062
+
+    def eye_dist(px, py):
+        d = 1e9
+        for sx in (-1, 1):
+            n = 24
+            for i in range(n + 1):
+                t = -1 + 2 * i / n
+                qx = cx + sx * ex + t * erx
+                qy = ey - ery * (1 - t * t)
+                d = min(d, math.hypot(px - qx, py - qy))
+        return d - eth
+
+    def inside(px, py):
+        # Drawn at 94% about the centre: a hair of margin, like SF Symbols.
+        px, py = (px - 0.5) / 0.94 + 0.5, (py - 0.5) / 0.94 + 0.5
+        shape = (rr_dist(px, py, cx, hy, hw, hh, hh * 0.46) <= 0 or
+                 any(tri_dist(px, py, *e) - ear_r <= 0 for e in ears))
+        if not shape:
+            return False
+        return not (eyes and eye_dist(px, py) <= 0)
+
+    N = 8
+    buf = bytearray(S * S * 4)                 # black, alpha set below
+    for y in range(S):
+        for x in range(S):
+            hits = 0
+            for j in range(N):
+                py = (y + (j + 0.5) / N) / S
+                for i in range(N):
+                    if inside((x + (i + 0.5) / N) / S, py):
+                        hits += 1
+            buf[(y * S + x) * 4 + 3] = int(255 * hits / (N * N) + 0.5)
+    return buf
+
+
 # ---------------------------------------------------------------- main
 
 ICONSET = {
@@ -246,6 +299,11 @@ def main():
                            ("128x128@2x.png", 256), ("icon.png", 512)):
             write_png(os.path.join(linux, name), size, size, render(size))
         print("✓ wrote Linux/src-tauri/icons")
+
+    # Menu bar: 18pt is the status-item height, so 18px and 36px (@2x).
+    for name, size in (("StatusIcon.png", 18), ("StatusIcon@2x.png", 36)):
+        write_png(os.path.join(res, name), size, size, render_status(size))
+    print("✓ wrote Resources/StatusIcon.png, StatusIcon@2x.png")
 
     ios = os.path.join(root, "iOS", "BeamerPresenter", "Assets.xcassets",
                        "AppIcon.appiconset")
