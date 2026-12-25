@@ -302,8 +302,8 @@ final class PresentationState: ObservableObject {
     /// Scratch notes are typed text; a larger file is not the app's own.
     private static let maxScratchBytes = 4 << 20
 
-    /// The entry at the notes path itself: `nil` when there is none, never what a
-    /// symbolic link there points at.
+    /// Whether something is at the notes path, and whether it is a regular file —
+    /// the entry itself, never what a symbolic link there points at.
     private func scratchEntry(_ url: URL) -> (exists: Bool, regular: Bool) {
         guard let st = FileType.lstatus(url.path) else { return (false, false) }
         return (true, FileType.isRegular(st))

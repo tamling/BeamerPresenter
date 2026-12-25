@@ -9,13 +9,13 @@ const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
 /// Reads a text file as UTF-8, falling back to Latin-1 (like the macOS app's
 /// TexNotes reader) so older .tex files still parse. None above the cap.
 fn read_text_lossy(path: &Path) -> Option<String> {
+    read_lossy_from(fs::File::open(path).ok()?)
+}
+
+fn read_lossy_from(file: fs::File) -> Option<String> {
     use std::io::Read;
     let mut bytes = Vec::new();
-    fs::File::open(path)
-        .ok()?
-        .take(MAX_TEXT_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    file.take(MAX_TEXT_BYTES + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > MAX_TEXT_BYTES {
         return None;
     }
@@ -76,10 +76,21 @@ fn read_text(path: String) -> Option<String> {
     }) {
         return None;
     }
-    if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
-        return None;
-    }
-    read_text_lossy(path)
+    // A deck folder can ship `talk.tex -> ~/secret`: the link is refused, not
+    // followed into the WebView.
+    let (file, _) = open_regular(path)?;
+    read_lossy_from(file)
+}
+
+/// Opens `path` only if it is a regular file itself, not a link to one: lstat,
+/// then a check that the opened handle is that same file, so a swap between the
+/// two is caught too.
+fn open_regular(path: &Path) -> Option<(fs::File, fs::Metadata)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).ok().filter(|m| m.is_file())?;
+    let file = fs::File::open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    (opened.is_file() && opened.dev() == meta.dev() && opened.ino() == meta.ino()).then_some((file, opened))
 }
 
 #[derive(serde::Serialize)]
@@ -124,7 +135,8 @@ const BUILD_PRODUCTS: [&str; 10] =
 /// this side then keeps what that code can reach small. The folder is copied to
 /// a private temp dir without links, special files or stale build products,
 /// the engine runs there directly with shell escape off and kpathsea's paranoid
-/// file limits, and only the finished PDF is copied back.
+/// file limits, and only the finished PDF (plus Beamer's .nav page map, for the
+/// notes) is copied back.
 #[tauri::command(async)]
 fn compile_tex(tex_path: String) -> CompileResult {
     let fail = |log: String| CompileResult { ok: false, pdf_path: None, log };
@@ -153,12 +165,23 @@ fn compile_tex(tex_path: String) -> CompileResult {
     if let Err(e) = copy_deck(dir, work.path(), &pdf_name) {
         return fail(e);
     }
-    if let Err(log) = run_latex(engine, &exe, bibtex.as_deref(), work.path(), stem) {
+    let shipped_bbl = dir.join(format!("{stem}.bbl"));
+    if let Err(log) = run_latex(engine, &exe, bibtex.as_deref(), work.path(), stem, &shipped_bbl) {
         return fail(log + COMPILE_HINT);
     }
     let built = work.path().join(&pdf_name);
     if !fs::symlink_metadata(&built).is_ok_and(|m| m.is_file()) {
         return fail(format!("{engine} finished without producing {pdf_name}.{COMPILE_HINT}"));
+    }
+    // The .nav is Beamer's frame-to-page map, which TexNotes reads beside the
+    // .tex to put each \note on its overlay pages; without a fresh one, notes
+    // would land on the wrong pages (or follow a stale map). Plain data the
+    // frontend parses itself, so it may come back too; failing to place it
+    // (a link there, say) only costs the exact mapping, not the compile.
+    let nav_name = format!("{stem}.nav");
+    let built_nav = work.path().join(&nav_name);
+    if fs::symlink_metadata(&built_nav).is_ok_and(|m| m.is_file()) {
+        let _ = place_file(&built_nav, &dir.join(&nav_name));
     }
     let dest = dir.join(&pdf_name);
     match place_file(&built, &dest) {
@@ -193,13 +216,17 @@ const LATEX_ENV: [(&str, &str); 3] = [("shell_escape", "f"), ("openin_any", "p")
 
 fn latex_command(exe: &Path, cwd: &Path) -> Command {
     let mut cmd = Command::new(exe);
-    cmd.envs(LATEX_ENV).current_dir(cwd);
+    // Paranoid mode still allows absolute paths below $TEXMFOUTPUT, which would
+    // reach outside the copy.
+    cmd.envs(LATEX_ENV).env_remove("TEXMFOUTPUT").current_dir(cwd);
     cmd
 }
 
 /// Engine twice; if the document asked for a bibliography, BibTeX and then the
-/// engine twice more. `Err` carries the log tail to show.
-fn run_latex(engine: &str, exe: &Path, bibtex: Option<&Path>, cwd: &Path, stem: &str) -> Result<(), String> {
+/// engine twice more. When BibTeX fails (or is missing) and the deck's folder
+/// ships its own `<stem>.bbl` — arXiv-style sources often have no .bib — that
+/// .bbl is used instead. `Err` carries the log tail to show.
+fn run_latex(engine: &str, exe: &Path, bibtex: Option<&Path>, cwd: &Path, stem: &str, shipped_bbl: &Path) -> Result<(), String> {
     let pass = || {
         let mut cmd = latex_command(exe, cwd);
         cmd.args(latex_args(stem));
@@ -210,15 +237,39 @@ fn run_latex(engine: &str, exe: &Path, bibtex: Option<&Path>, cwd: &Path, stem: 
     if !aux_wants_bibtex(&cwd.join(format!("{stem}.aux"))) {
         return Ok(());
     }
-    let Some(bibtex) = bibtex else {
-        return Err("This document has a bibliography, but bibtex is not installed.".into());
+    let bib = match bibtex {
+        Some(bibtex) => {
+            let mut cmd = latex_command(bibtex, cwd);
+            cmd.arg(format!("./{stem}"));
+            // 1 means warnings only (an unused entry, a missing field): not a failure.
+            run_step("bibtex", cmd, |s| matches!(s.code(), Some(0 | 1)))
+        }
+        None => Err("This document has a bibliography, but bibtex is not installed.".into()),
     };
-    let mut cmd = latex_command(bibtex, cwd);
-    cmd.arg(format!("./{stem}"));
-    // 1 means warnings only (an unused entry, a missing field): not a failure.
-    run_step("bibtex", cmd, |s| matches!(s.code(), Some(0 | 1)))?;
+    if let Err(log) = bib {
+        if copy_regular_file(shipped_bbl, &cwd.join(format!("{stem}.bbl"))).is_err() {
+            return Err(log);
+        }
+    }
     pass()?;
     pass()
+}
+
+/// Copies one regular file (never through a link, at most MAX_TEXT_BYTES) to
+/// `to`, replacing whatever a failed tool run left there.
+fn copy_regular_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let not_regular = || std::io::Error::other("not a regular file");
+    let (file, meta) = open_regular(from).ok_or_else(not_regular)?;
+    if meta.len() > MAX_TEXT_BYTES {
+        return Err(std::io::Error::other("too large"));
+    }
+    match fs::remove_file(to) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut output = fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+    std::io::copy(&mut std::io::Read::take(file, MAX_TEXT_BYTES), &mut output)?;
+    Ok(())
 }
 
 /// Runs one tool to completion, mapping a failure or timeout to the log tail.
@@ -912,11 +963,13 @@ mod tests {
         let cmd = latex_command(Path::new("/bin/true"), Path::new("/tmp"));
         let envs: Vec<(String, String)> = cmd
             .get_envs()
-            .map(|(k, v)| (k.to_string_lossy().into(), v.unwrap().to_string_lossy().into()))
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into(), v?.to_string_lossy().into())))
             .collect();
         for pair in [("shell_escape", "f"), ("openin_any", "p"), ("openout_any", "p")] {
             assert!(envs.contains(&(pair.0.into(), pair.1.into())), "{pair:?} missing");
         }
+        // TEXMFOUTPUT would re-open absolute paths under paranoid mode: removed.
+        assert!(cmd.get_envs().any(|(k, v)| k == "TEXMFOUTPUT" && v.is_none()));
         assert_eq!(cmd.get_current_dir(), Some(Path::new("/tmp")));
     }
 
@@ -1073,10 +1126,10 @@ mod tests {
         let pdf = deck.join("talk.pdf");
         assert_eq!(r.pdf_path.as_deref(), Some(pdf.to_str().unwrap()));
         assert!(fs::read(&pdf).unwrap().starts_with(b"%PDF"));
-        // Only the PDF came back; no build products, no temp file.
+        // Only the PDF and the .nav came back; no other build products, no temp file.
         let mut names: Vec<String> = fs::read_dir(&deck).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into()).collect();
         names.sort();
-        assert_eq!(names, ["refs.bib", "talk.aux", "talk.pdf", "talk.tex"]);
+        assert_eq!(names, ["refs.bib", "talk.aux", "talk.nav", "talk.pdf", "talk.tex"]);
         assert!(!root.path().join("BACKTICK").exists());
         assert!(!Path::new("BACKTICK").exists());
         // The bibliography really went through BibTeX: the label is resolved.
@@ -1173,6 +1226,83 @@ ok
         let r = compile_tex(root.path().join("t.tex").to_string_lossy().into());
         assert!(!r.ok);
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+    }
+
+    /// An overlay deck brings a fresh .nav back, replacing a stale one, so
+    /// TexNotes maps each note to its frame's pages.
+    #[test]
+    fn compile_brings_back_a_fresh_nav() {
+        if !have_latex() {
+            return;
+        }
+        let root = PrivateDir::new("test-nav").unwrap();
+        let deck = r"\documentclass{beamer}
+\begin{document}
+\begin{frame}A\pause B\pause C\note{first}\end{frame}
+\begin{frame}D\note{second}\end{frame}
+\end{document}
+";
+        fs::write(root.path().join("talk.tex"), deck).unwrap();
+        fs::write(root.path().join("talk.nav"), "\\headcommand {\\beamer@framepages {1}{1}}\n").unwrap();
+        let r = compile_tex(root.path().join("talk.tex").to_string_lossy().into());
+        assert!(r.ok, "{}", r.log);
+        let nav = fs::read_to_string(root.path().join("talk.nav")).unwrap();
+        // Frame 1 has three overlay pages, frame 2 is page 4.
+        assert!(nav.contains("\\beamer@framepages {1}{3}"), "{nav}");
+        assert!(nav.contains("\\beamer@framepages {4}{4}"), "{nav}");
+        // A link at the .nav's place is left alone; the PDF still arrives.
+        use std::os::unix::fs::symlink;
+        let victim = root.path().join("victim");
+        fs::write(&victim, "keep me").unwrap();
+        fs::remove_file(root.path().join("talk.nav")).unwrap();
+        symlink(&victim, root.path().join("talk.nav")).unwrap();
+        let r = compile_tex(root.path().join("talk.tex").to_string_lossy().into());
+        assert!(r.ok, "{}", r.log);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+    }
+
+    /// A deck that ships a .bbl but no .bib still compiles: BibTeX fails, the
+    /// shipped .bbl is used.
+    #[test]
+    fn falls_back_to_a_shipped_bbl() {
+        if !have_latex() {
+            return;
+        }
+        let root = PrivateDir::new("test-bbl").unwrap();
+        fs::write(root.path().join("talk.tex"), BEAMER_DECK).unwrap();
+        fs::write(
+            root.path().join("talk.bbl"),
+            "\\begin{thebibliography}{1}\n\\bibitem{knuth} Donald Knuth.\n\\newblock The TeXbook, 1984.\n\\end{thebibliography}\n",
+        )
+        .unwrap();
+        let r = compile_tex(root.path().join("talk.tex").to_string_lossy().into());
+        assert!(r.ok, "{}", r.log);
+        let pdftotext = std::process::Command::new("pdftotext").arg(root.path().join("talk.pdf")).arg("-").output();
+        if let Ok(out) = pdftotext {
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(text.contains("Knuth") && text.contains("[1]"), "{text}");
+        }
+        // Without a .bbl the missing .bib is still an error.
+        fs::remove_file(root.path().join("talk.bbl")).unwrap();
+        let r = compile_tex(root.path().join("talk.tex").to_string_lossy().into());
+        assert!(!r.ok);
+    }
+
+    #[test]
+    fn read_text_refuses_links() {
+        use std::os::unix::fs::symlink;
+        let dir = PrivateDir::new("test-read").unwrap();
+        let secret = dir.path().join("secret.txt");
+        fs::write(&secret, "SECRET").unwrap();
+        let tex = dir.path().join("talk.tex");
+        symlink(&secret, &tex).unwrap();
+        symlink(&secret, dir.path().join("talk.nav")).unwrap();
+        assert_eq!(read_text(tex.to_string_lossy().into()), None);
+        assert_eq!(read_text(dir.path().join("talk.nav").to_string_lossy().into()), None);
+        fs::remove_file(&tex).unwrap();
+        fs::write(&tex, "\\note{hi}").unwrap();
+        assert_eq!(read_text(tex.to_string_lossy().into()).as_deref(), Some("\\note{hi}"));
+        assert_eq!(read_text(secret.to_string_lossy().into()), None);
     }
 }
 

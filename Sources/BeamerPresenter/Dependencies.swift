@@ -4,10 +4,14 @@ import AppKit   // NSWorkspace, for locating LibreOffice via Launch Services
 /// Startup checks and on-demand LaTeX compilation. A LaTeX install lets the app
 /// compile a `.tex` to its PDF; nothing here is required to present a PDF.
 enum Dependencies {
-    /// LaTeX engines we consider, in order of preference. Never latexmk: it parses
-    /// the `.aux` a document writes and passes names from it to Perl's `open` and
-    /// to a shell, so a deck could run commands through it (see `LatexBuild`).
-    private static let latexTools = ["pdflatex", "lualatex", "xelatex"]
+    /// The only LaTeX engine we run. Never latexmk: it parses the `.aux` a
+    /// document writes and passes names from it to Perl's `open` and to a shell,
+    /// so a deck could run commands through it (see `LatexBuild`). Not lualatex
+    /// either: `\directlua` gets Lua's `io.open`, which kpathsea's `openout_any`
+    /// does not check, so a deck could write anywhere (`--safer` breaks
+    /// luaotfload). Nor xelatex: it starts xdvipdfmx through a shell with the job
+    /// name in double quotes, so a file named `talk$(cmd).tex` runs `cmd`.
+    private static let latexTools = ["pdflatex"]
     /// Common install locations (MacTeX / TeX Live, Homebrew).
     static let searchDirs = [
         "/Library/TeX/texbin", "/usr/texbin",
@@ -57,6 +61,7 @@ enum Dependencies {
 
     enum CompileResult {
         case success(URL)     // the produced PDF
+        case successWithWarning(URL, String)  // the PDF, plus something to tell the user
         case failure(String)  // a (truncated) log to show
     }
 
@@ -128,6 +133,7 @@ enum Dependencies {
     static func compile(texURL: URL, engine: (name: String, path: String)) -> CompileResult {
         switch LatexBuild.build(texURL: texURL, engine: engine, searchDirs: searchDirs) {
         case .success(let pdf): return .success(pdf)
+        case .successWithWarning(let pdf, let warning): return .successWithWarning(pdf, warning)
         case .failure(let message): return .failure(message)
         }
     }

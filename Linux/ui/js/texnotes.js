@@ -27,28 +27,42 @@ const TexNotes = (() => {
 
     const navPath = texPath.replace(/\.tex$/i, ".nav");
     const nav = await invoke("read_text", { path: navPath });
-    const ranges = nav ? framePages(nav) : [];
+    const ranges = nav ? ownedRanges(framePages(nav), pageCount) : [];
 
     const byPage = new Map();
     for (const [frame, note] of notes) {
-      let lo, hi;
+      let start, end;
       if (frame < ranges.length) {
-        [lo, hi] = ranges[frame];
+        if (!ranges[frame]) continue; // overlapped an earlier frame's pages
+        [start, end] = ranges[frame];
       } else if (ranges.length === 0) {
-        lo = hi = frame; // one page per frame (0-based)
+        if (frame >= pageCount) continue;
+        start = end = frame; // one page per frame (0-based)
       } else {
         continue; // nav present but frame unknown
       }
-      // Clamp before iterating: a crafted `.nav` range is otherwise walked one
-      // page at a time, with the filter bounding the body, not the loop (and
-      // `parseInt` of a huge number gives Infinity, which never terminates).
-      const start = Math.max(0, lo);
-      const end = Math.min(hi, pageCount - 1);
-      for (let p = start; p <= end; p++) {
-        byPage.set(p, byPage.has(p) ? byPage.get(p) + "\n\n" + note : note);
-      }
+      for (let p = start; p <= end; p++) byPage.set(p, note);
     }
     return byPage;
+  }
+
+  // A page belongs to one frame. Beamer writes the frames' ranges in page
+  // order, back to back, so each range must start after the previous one
+  // ended; one that does not (only a crafted `.nav` does that) gets no pages
+  // — null — instead of copying its note onto pages already taken. Ranges are
+  // clamped to the document, and the walk stops once every page is taken, so
+  // the total work is bounded by frames + pages however large the numbers.
+  function ownedRanges(ranges, pageCount) {
+    const owned = [];
+    let nextFree = 0;
+    for (const [lo, hi] of ranges) {
+      if (nextFree >= pageCount) break;
+      if (hi < lo || lo < nextFree || lo >= pageCount) { owned.push(null); continue; }
+      const end = Math.min(hi, pageCount - 1);
+      owned.push([lo, end]);
+      nextFree = end + 1;
+    }
+    return owned;
   }
 
   // ---- .nav parsing -------------------------------------------------------
@@ -60,8 +74,9 @@ const TexNotes = (() => {
     const ranges = [];
     let m;
     while ((m = re.exec(nav)) !== null) {
+      // hi < lo is an empty frame (no pages); ownedRanges drops it.
       const lo = Math.max(0, parseInt(m[1], 10) - 1);
-      const hi = Math.max(lo, parseInt(m[2], 10) - 1);
+      const hi = parseInt(m[2], 10) - 1;
       ranges.push([lo, hi]);
     }
     return ranges;

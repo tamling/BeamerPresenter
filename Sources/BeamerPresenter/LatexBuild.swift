@@ -9,8 +9,8 @@ import Foundation
 /// Runs a child to completion with a bounded log and a deadline.
 enum ChildProcess {
     /// How long one compile or conversion may run, all passes together, before
-    /// we kill it. Generous on purpose: a first lualatex run on a figure-heavy
-    /// deck legitimately takes minutes.
+    /// we kill it. Generous on purpose: a first run on a figure-heavy deck
+    /// (fonts generated on demand) legitimately takes minutes.
     static let timeout: TimeInterval = 600
     /// How much of a child's output we hold on to while it runs.
     static let logTailLimit = 64 * 1024
@@ -240,6 +240,7 @@ enum DeckCopy {
 enum LatexBuild {
     enum Outcome {
         case success(URL)     // the PDF, installed next to the .tex
+        case successWithWarning(URL, String)  // installed, but citations may be missing
         case failure(String)  // what to show
     }
 
@@ -250,7 +251,7 @@ enum LatexBuild {
     /// Caps how much of the `.aux` we read to look for `\bibdata`.
     private static let maxAuxBytes = 16 << 20
 
-    /// Builds `texURL` with `engine` (pdflatex, xelatex or lualatex): engine twice,
+    /// Builds `texURL` with `engine` (pdflatex — see `Dependencies.latexTools`): engine twice,
     /// `bibtex` and the engine twice more if the document has a bibliography,
     /// then only `<name>.pdf` is copied back beside the original. Synchronous —
     /// call it off the main actor. `searchDirs` go in front of PATH and are where
@@ -301,7 +302,7 @@ enum LatexBuild {
         }
 
         var failure: String?
-        var note = ""
+        var warning: String?
         for _ in 0..<2 where failure == nil {
             failure = pass(engine.name, engine.path, engineArgs)
         }
@@ -309,21 +310,36 @@ enum LatexBuild {
         if failure == nil, let data = CappedFile.read(aux, cap: maxAuxBytes, followLinks: false),
            data.range(of: Data("\\bibdata".utf8)) != nil {
             if let bibtex = bibtexPath(near: engine.path, searchDirs: searchDirs) {
-                // bibtex warns with status 1 and still writes a usable .bbl, so
-                // only the engine passes after it decide.
-                _ = pass("bibtex", bibtex, ["./" + job])
+                // Status 1 is warnings only, with a usable .bbl. 2 and up is an
+                // error — a missing .bib or .bst — and the engine passes would still
+                // succeed with every citation as "??", so it must not stay silent.
+                let bbl = work.appendingPathComponent(job + ".bbl")
+                if let run = ChildProcess.run(bibtex, ["./" + job], in: work,
+                                              environment: environment, until: deadline) {
+                    if run.timedOut {
+                        failure = "Stopped bibtex after \(Int(ChildProcess.timeout / 60)) minutes.\n\n"
+                            + run.log
+                    } else if run.status >= 2 || FileType.lstatus(bbl.path) == nil {
+                        warning = "bibtex reported errors, so citations may show as ??. "
+                            + "(A deck that ships only a .bbl and no .bib must be built outside "
+                            + "the app.)\n\n" + run.log
+                    }
+                } else {
+                    warning = "Could not start bibtex, so citations may show as ??."
+                }
                 for _ in 0..<2 where failure == nil {
                     failure = pass(engine.name, engine.path, engineArgs)
                 }
             } else {
-                note = "\n\nThe deck has a bibliography, but bibtex was not found."
+                warning = "The deck has a bibliography, but bibtex was not found, "
+                    + "so citations may show as ??."
             }
         }
 
         let built = work.appendingPathComponent(pdfName)
         guard failure == nil, let st = FileType.lstatus(built.path), FileType.isRegular(st) else {
             let log = failure ?? "\(engine.name) produced no PDF."
-            return .failure(log + note + "\n\n" + outsideHint)
+            return .failure(log + (warning.map { "\n\n" + $0 } ?? "") + "\n\n" + outsideHint)
         }
         let destination = folder.appendingPathComponent(pdfName)
         do {
@@ -333,13 +349,18 @@ enum LatexBuild {
         } catch {
             return .failure("Could not save \(pdfName).")
         }
+        if let warning { return .successWithWarning(destination, warning) }
         return .success(destination)
     }
 
     /// The engine's environment. kpathsea takes these from the environment, so
     /// they override whatever texmf.cnf says: no shell escape at all, and no
-    /// reading dot files or anything outside the (copied) folder, and no writing
-    /// outside it. The copy holds no links, so the name checks are enough there.
+    /// writing outside the (copied) folder — the copy holds no links, so the name
+    /// checks are enough there. Reads are NOT confined: `openin_any=p` covers
+    /// `\input`/`\openin` (and `\pdfximage`, `\pdffiledump`), but pdfTeX's
+    /// `\pdfobj stream file {…}` opens an absolute path anyway, so a deck can copy
+    /// any file the user can read into its PDF. The trust prompt says so; only a
+    /// sandbox would stop it.
     static func buildEnvironment(searchDirs: [String]) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         // The engine runs its own helpers (kpsewhich, mktexpk), so the TeX bin
