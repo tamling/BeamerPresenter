@@ -134,7 +134,7 @@ jobs:
 
       - name: Publish release with .deb
         if: steps.decide.outputs.mode == 'version'
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           # A tag push already failed in the build job unless it is v<app version>.
           tag_name: ${{ steps.decide.outputs.tag }}
@@ -147,7 +147,7 @@ jobs:
 
       - name: Update the main (latest) pre-release
         if: steps.decide.outputs.mode == 'rolling'
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: main-latest
           name: BeamerPresenter main (latest build)
